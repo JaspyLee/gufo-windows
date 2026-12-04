@@ -14,6 +14,11 @@ Tested live on **AMD Ryzen AI MAX+ 395** (Radeon 8060S `gfx1151` + XDNA2 NPU, 64
 | `gufo.exe serve llm` + `--speculative mtp --mtp-model embedded` (reasoning prose) | — | **93.8 tok/s** (72.9% draft acceptance) |
 | `gufo.exe serve llm` + `--speculative mtp --mtp-model embedded --think off` (Python code) | — | **100.9 tok/s** (9.99 ms/tok mean ITL) |
 
+| Test (`Inkling-2-Mini-Uncensored-AD-Q5_K.gguf`, 17.84 GiB, `Q5_1`/`Q5_K` load repack) | GPU only | GPU + XDNA2 NPU (`INKLING_NPU=1`) |
+| --- | ---: | ---: |
+| `gufo.exe serve llm` (`7.3K` prompt prefill, plain decode) | **1,732.1 tok/s** (25.4 tok/s tg) | 1,596.1 tok/s (25.5 tok/s tg, 1,332 NPU layers @ 3.13 ms/layer) |
+| `gufo.exe serve llm` (`11.4K` prompt prefill, plain decode) | **1,657.6 tok/s** (25.1 tok/s tg) | 1,566.2 tok/s (24.7 tok/s tg) |
+
 *(For 140–159 tok/s on code/JSON, add a compatible DFlash2 draft GGUF with `--speculative dflash2 --dflash-model <path>` or `--speculative auto --dflash-model <path> --mtp-model embedded`.)*
 
 ---

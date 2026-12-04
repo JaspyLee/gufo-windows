@@ -2850,10 +2850,36 @@ __global__ void Q8ToNvfp4(const unsigned char* src, std::size_t src_stride,
   }
 }
 
+__device__ __forceinline__ float Q5KValue(const unsigned char* b, int i) {
+  const float d = __half2float(*reinterpret_cast<const __half*>(b));
+  const float dmin = __half2float(*reinterpret_cast<const __half*>(b + 2));
+  const unsigned char* sc = b + 4;
+  const unsigned char* qh = b + 16;
+  const unsigned char* qs = b + 48;
+  const int group = i >> 5;
+  const int lane = i & 31;
+  unsigned char scale = 0;
+  unsigned char minimum = 0;
+  if (group < 4) {
+    scale = sc[group] & 0x3FU;
+    minimum = sc[group + 4] & 0x3FU;
+  } else {
+    scale = (sc[group + 4] & 0x0FU) | ((sc[group - 4] >> 6U) << 4U);
+    minimum = (sc[group + 4] >> 4U) | ((sc[group] >> 6U) << 4U);
+  }
+  const unsigned char packed = qs[(group / 2) * 32 + lane];
+  const int quant4 = (group & 1) != 0 ? packed >> 4U : packed & 0x0FU;
+  const int quant = quant4 | (((qh[lane] >> group) & 1U) << 4U);
+  return d * static_cast<float>(scale) * static_cast<float>(quant) -
+         dmin * static_cast<float>(minimum);
+}
+
 __device__ __forceinline__ float GgmlElem(int gtype, const unsigned char* row,
                                           int idx) {
   if (gtype == static_cast<int>(GgmlType::kQ4_K))
     return Q4KValue(row + (idx / 256) * 144, idx % 256);
+  if (gtype == static_cast<int>(GgmlType::kQ5_K))
+    return Q5KValue(row + (idx / 256) * 176, idx % 256);
   if (gtype == static_cast<int>(GgmlType::kQ5_0)) {
     const unsigned char* b = row + (idx / 32) * 22;
     const float d = __half2float(*reinterpret_cast<const __half*>(b));
@@ -2864,6 +2890,17 @@ __device__ __forceinline__ float GgmlElem(int gtype, const unsigned char* row,
     const int q = i < 16 ? (b[6 + i] & 0x0F) : (b[6 + i - 16] >> 4);
     return d * static_cast<float>(
                    static_cast<int>(q | (((qh >> i) & 1U) << 4)) - 16);
+  }
+  if (gtype == static_cast<int>(GgmlType::kQ5_1)) {
+    const unsigned char* b = row + (idx / 32) * 24;
+    const float d = __half2float(*reinterpret_cast<const __half*>(b));
+    const float m = __half2float(*reinterpret_cast<const __half*>(b + 2));
+    const int i = idx % 32;
+    unsigned int qh = 0;
+    for (int k = 0; k < 4; ++k)
+      qh |= static_cast<unsigned int>(b[4 + k]) << (8 * k);
+    const int q = i < 16 ? (b[8 + i] & 0x0F) : (b[8 + i - 16] >> 4);
+    return d * static_cast<float>(q | (((qh >> i) & 1U) << 4)) + m;
   }
   // Q6_K
   const unsigned char* b = row + (idx / 256) * 210;
@@ -3309,6 +3346,7 @@ std::shared_ptr<Model> Model::Load(const std::string& path,
       case GgmlType::kQ5_K:
       case GgmlType::kQ6_K:
       case GgmlType::kQ5_0:
+      case GgmlType::kQ5_1:
         if (!cfg->loop_arch) {
           if (error != nullptr)
             *error = "unsupported tensor type in " + std::string(info.name);
