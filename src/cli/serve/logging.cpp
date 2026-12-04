@@ -1,6 +1,12 @@
 #include "src/cli/serve/logging.hpp"
 
+#if defined(_WIN32)
+#include <io.h>
+#include <windows.h>
+#include <psapi.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -54,7 +60,11 @@ std::string CurrentTimestamp() {
   const auto now = std::chrono::system_clock::now();
   const auto seconds = std::chrono::system_clock::to_time_t(now);
   std::tm calendar{};
+#if defined(_WIN32)
+  ::localtime_s(&calendar, &seconds);
+#else
   ::localtime_r(&seconds, &calendar);
+#endif
   std::array<char, 32> buffer{};
   const auto written = std::strftime(buffer.data(), buffer.size(),
                                      "%Y-%m-%d %H:%M:%S", &calendar);
@@ -120,7 +130,11 @@ void Logger::Log(LogLevel level, std::string_view component,
     return;
   }
   static const bool color =
+#if defined(_WIN32)
+      std::getenv("NO_COLOR") == nullptr && ::_isatty(::_fileno(stderr)) != 0;
+#else
       std::getenv("NO_COLOR") == nullptr && ::isatty(STDERR_FILENO) != 0;
+#endif
   const char* tag = level == LogLevel::kError   ? "ERROR"
                     : level == LogLevel::kWarn  ? "WARN"
                     : level == LogLevel::kDebug ? "DEBUG"
@@ -164,9 +178,24 @@ void Logger::LogFormatted(LogLevel level, std::string_view component,
 
 std::string Logger::MemoryStatus() {
   std::ostringstream output;
+#if defined(_WIN32)
+  PROCESS_MEMORY_COUNTERS pmc{};
+  std::size_t rss_mib = 0;
+  if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+    rss_mib = pmc.WorkingSetSize / (1024 * 1024);
+  }
+  MEMORYSTATUSEX ms{};
+  ms.dwLength = sizeof(ms);
+  std::size_t avail_mib = 0;
+  if (GlobalMemoryStatusEx(&ms)) {
+    avail_mib = static_cast<std::size_t>(ms.ullAvailPhys / (1024 * 1024));
+  }
+  output << "rss_mib=" << rss_mib << " host_available_mib=" << avail_mib;
+#else
   output << "rss_mib=" << ReadMemoryKiB("/proc/self/status", "VmRSS:") / 1024
          << " host_available_mib="
          << ReadMemoryKiB("/proc/meminfo", "MemAvailable:") / 1024;
+#endif
   return output.str();
 }
 

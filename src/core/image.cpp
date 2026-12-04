@@ -1,10 +1,15 @@
 #include "src/core/image.hpp"
 
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
 #include <curl/curl.h>
 #include <jpeglib.h>
-#include <netinet/in.h>
 #include <png.h>
-#include <sys/socket.h>
 #include <webp/decode.h>
 
 #include <algorithm>
@@ -537,8 +542,13 @@ std::vector<std::uint8_t> ReadImageUrl(std::string_view url,
         }
         if (!IsPublicImageAddress(ip))
           return CURL_SOCKET_BAD;
+#if defined(_WIN32)
+        return ::socket(endpoint->family, endpoint->socktype,
+                        endpoint->protocol);
+#else
         return ::socket(endpoint->family, endpoint->socktype | SOCK_CLOEXEC,
                         endpoint->protocol);
+#endif
       });
   struct Download {
     std::vector<std::uint8_t>& bytes;

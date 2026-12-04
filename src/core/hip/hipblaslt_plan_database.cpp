@@ -1,8 +1,13 @@
 #include "src/core/hip/detail/hipblaslt_plan_database.hpp"
 
+#if defined(_WIN32)
+#include "src/core/platform/win32_compat.hpp"
+#include <atomic>
+#else
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -26,13 +31,21 @@ struct DatabasePublication {
   std::filesystem::path temporary;
   ~DatabasePublication() {
     if (file >= 0)
+#if defined(_WIN32)
+      gufo::win32_compat::close_fd(file);
+#else
       ::close(file);
+#endif
     if (!temporary.empty()) {
       std::error_code ignored;
       std::filesystem::remove(temporary, ignored);
     }
     if (lock >= 0)
+#if defined(_WIN32)
+      gufo::win32_compat::close_fd(lock);
+#else
       ::close(lock);
+#endif
   }
 };
 
@@ -280,6 +293,15 @@ bool SaveHipblasLtPlanDatabase(const std::filesystem::path& path,
 
   DatabasePublication publication;
   const auto lock_path = path.string() + ".lock";
+#if defined(_WIN32)
+  publication.lock = gufo::win32_compat::open_bin(lock_path.c_str(),
+                                                  O_RDWR | O_CREAT, 0600);
+  if (publication.lock < 0) {
+    if (error)
+      *error = "failed to lock plan database";
+    return false;
+  }
+#else
   publication.lock =
       ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
   if (publication.lock < 0 || ::flock(publication.lock, LOCK_EX) != 0) {
@@ -287,6 +309,7 @@ bool SaveHipblasLtPlanDatabase(const std::filesystem::path& path,
       *error = "failed to lock plan database";
     return false;
   }
+#endif
   // Concurrent tuners may have discovered different shapes. Merge under the
   // writer lock; readers continue to see the previous complete publication.
   auto merged = database;
@@ -299,8 +322,16 @@ bool SaveHipblasLtPlanDatabase(const std::filesystem::path& path,
         merged.records.push_back(record);
     }
   }
+#if defined(_WIN32)
+  static std::atomic<unsigned long> tmp_seq{0};
+  std::string temporary = path.string() + ".tmp." + std::to_string(_getpid()) +
+                          "." + std::to_string(tmp_seq.fetch_add(1));
+  publication.file = gufo::win32_compat::open_bin(
+      temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+#else
   std::string temporary = path.string() + ".tmp.XXXXXX";
   publication.file = ::mkstemp(temporary.data());
+#endif
   if (publication.file < 0) {
     if (error)
       *error = "failed to create temporary plan database";
@@ -336,8 +367,13 @@ bool SaveHipblasLtPlanDatabase(const std::filesystem::path& path,
   const auto bytes = std::move(output).str();
   std::size_t written = 0;
   while (written < bytes.size()) {
+#if defined(_WIN32)
+    const auto count = gufo::win32_compat::write_fd(
+        publication.file, bytes.data() + written, bytes.size() - written);
+#else
     const auto count = ::write(publication.file, bytes.data() + written,
                                bytes.size() - written);
+#endif
     if (count < 0 && errno == EINTR)
       continue;
     if (count <= 0) {
@@ -347,11 +383,21 @@ bool SaveHipblasLtPlanDatabase(const std::filesystem::path& path,
     }
     written += static_cast<std::size_t>(count);
   }
+#if defined(_WIN32)
+  if (gufo::win32_compat::fsync_fd(publication.file) != 0) {
+    if (error)
+      *error = "failed to flush plan database";
+    return false;
+  }
+  gufo::win32_compat::close_fd(publication.file);
+  publication.file = -1;
+#else
   if (::fsync(publication.file) != 0) {
     if (error)
       *error = "failed to flush plan database";
     return false;
   }
+#endif
   std::filesystem::rename(publication.temporary, path, filesystem_error);
   if (filesystem_error) {
     if (error)

@@ -1,7 +1,11 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/npu_gemm.hpp"
 
+#if defined(_WIN32)
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -42,8 +46,28 @@ std::int64_t NowMs() {
 }
 
 // GUFO_NPU_TRACE=<path>: one line per NPU-path event, written through O_DSYNC
-// so the last line survives a hang or a freeze.
+// (or FILE_FLAG_WRITE_THROUGH on Windows) so the last line survives a hang.
 void Trace(const char* what, long a = 0, long b = 0) {
+#if defined(_WIN32)
+  static const HANDLE h = [] {
+    const char* path = std::getenv("GUFO_NPU_TRACE");
+    if (path == nullptr || path[0] == '\0') {
+      return INVALID_HANDLE_VALUE;
+    }
+    return CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       nullptr, OPEN_ALWAYS, FILE_FLAG_WRITE_THROUGH, nullptr);
+  }();
+  if (h == INVALID_HANDLE_VALUE) {
+    return;
+  }
+  char line[160];
+  const int n = std::snprintf(line, sizeof line, "%lld %s %ld %ld\n",
+                              static_cast<long long>(NowMs()), what, a, b);
+  if (n > 0) {
+    DWORD written = 0;
+    (void)WriteFile(h, line, static_cast<DWORD>(n), &written, nullptr);
+  }
+#else
   static const int fd = [] {
     const char* path = std::getenv("GUFO_NPU_TRACE");
     return path != nullptr && path[0] != '\0'
@@ -59,6 +83,7 @@ void Trace(const char* what, long a = 0, long b = 0) {
   if (n > 0) {
     (void)!write(fd, line, static_cast<std::size_t>(n));
   }
+#endif
 }
 
 struct Call {
@@ -191,6 +216,7 @@ struct NpuGemm::Impl {
     void* private_host{nullptr};
     bool weight_private{false};  // weights: encoded in pinned memory, then
                                  // moved to NPU-only pages
+    bool use_private{false};     // fallback when userptr import is unsupported
   };
   std::vector<Buffer> buffers;
   const bool isolate{std::getenv("GUFO_NPU_ISOLATE") != nullptr};
@@ -269,7 +295,8 @@ struct NpuGemm::Impl {
 
   xrt::bo& NpuBo(int id) {
     Buffer& b = buffers[id];
-    return (isolate || b.weight_private) ? b.private_bo : b.shared_bo;
+    return (isolate || b.weight_private || b.use_private) ? b.private_bo
+                                                          : b.shared_bo;
   }
 
   static double Since(std::chrono::steady_clock::time_point t) {
@@ -281,7 +308,7 @@ struct NpuGemm::Impl {
   void CopyToNpu(int id) {
     const auto t0 = std::chrono::steady_clock::now();
     Buffer& b = buffers[id];
-    if (isolate || b.weight_private) {
+    if (isolate || b.weight_private || b.use_private) {
       copy_pool.Copy(b.private_host, b.host, b.bytes);
     }
     NpuBo(id).sync(XCL_BO_SYNC_BO_TO_DEVICE);
@@ -292,7 +319,7 @@ struct NpuGemm::Impl {
     const auto t0 = std::chrono::steady_clock::now();
     Buffer& b = buffers[id];
     NpuBo(id).sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-    if (isolate) {
+    if (isolate || b.use_private) {
       copy_pool.Copy(b.host, b.private_host, b.bytes);
     }
     copy_c_us += Since(t0);
@@ -599,8 +626,15 @@ int NpuGemm::NewBuffer(std::size_t bytes, std::string* error) {
           xrt::bo(i.device, bytes, XRT_BO_FLAGS_HOST_ONLY, i.group_a);
       buffer.private_host = buffer.private_bo.map<void*>();
     } else {
-      buffer.shared_bo =
-          xrt::bo(i.device, host, bytes, XRT_BO_FLAGS_HOST_ONLY, i.group_a);
+      try {
+        buffer.shared_bo =
+            xrt::bo(i.device, host, bytes, XRT_BO_FLAGS_HOST_ONLY, i.group_a);
+      } catch (const std::exception&) {
+        buffer.use_private = true;
+        buffer.private_bo =
+            xrt::bo(i.device, bytes, XRT_BO_FLAGS_HOST_ONLY, i.group_a);
+        buffer.private_host = buffer.private_bo.map<void*>();
+      }
     }
     i.buffers.push_back(std::move(buffer));
   } catch (const std::exception& e) {

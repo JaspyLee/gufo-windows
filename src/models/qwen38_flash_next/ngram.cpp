@@ -1,7 +1,11 @@
 #include "src/models/qwen38_flash_next/ngram.hpp"
 
+#if defined(_WIN32)
+#include "src/core/platform/win32_compat.hpp"
+#else
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -73,7 +77,11 @@ NgramTable::~NgramTable() {
     w.join();
   }
   if (fd_ >= 0) {
+#if defined(_WIN32)
+    gufo::win32_compat::close_fd(fd_);
+#else
     ::close(fd_);
+#endif
   }
 }
 
@@ -100,12 +108,17 @@ std::unique_ptr<NgramTable> NgramTable::Open(
   t->base_offset_ = file_offset;
   // Direct I/O bypasses the page cache; the mapping used for the rest of the
   // model must not be used here or every touched row would stay resident.
+#if defined(_WIN32)
+  t->fd_ = ::_dup(file_descriptor);
+  t->direct_ = false;
+#else
   const auto path = "/proc/self/fd/" + std::to_string(file_descriptor);
   t->fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
   t->direct_ = t->fd_ >= 0;
   if (t->fd_ < 0) {
     t->fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   }
+#endif
   if (t->fd_ < 0) {
     if (error_msg != nullptr) {
       *error_msg = std::string("cannot open bound n-gram table: ") +
@@ -187,7 +200,12 @@ bool NgramTable::ReadOne(std::uint32_t row, float* dst,
       entry != nullptr ? cache_rows_.data() + slot * row_bytes_ : nullptr;
   std::size_t got = 0;
   while (got < needed) {
+#if defined(_WIN32)
+    const ssize_t n = gufo::win32_compat::pread_fd(
+        fd_, base + got, length - got, static_cast<std::int64_t>(begin + got));
+#else
     const ssize_t n = ::pread(fd_, base + got, length - got, begin + got);
+#endif
     if (n <= 0) {
       if (n < 0 && errno == EINTR) {
         continue;

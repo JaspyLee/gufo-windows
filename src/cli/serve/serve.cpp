@@ -1,6 +1,8 @@
 #include "src/cli/serve/serve.hpp"
 
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -28,9 +30,7 @@
 
 #include "src/cli/arg_parser.hpp"
 #include "src/cli/sampling_options.hpp"
-#include "src/cli/serve/asr_service.hpp"
 #include "src/cli/serve/http_server.hpp"
-#include "src/cli/serve/image_api.hpp"
 #include "src/cli/serve/inference_backend.hpp"
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/sampling_request.hpp"
@@ -40,10 +40,14 @@
 #include <hip/hip_runtime_api.h>
 #endif
 #include "src/cli/serve/trace.hpp"
+#if defined(GUFO_ENABLE_MEDIA)
+#include "src/cli/serve/asr_service.hpp"
+#include "src/cli/serve/image_api.hpp"
 #include "src/cli/serve/tts_service.hpp"
 #include "src/cli/serve/video_jobs.hpp"
 #include "src/cli/video/video.hpp"
 #include "src/models/qwen3_tts/audio.hpp"
+#endif
 
 namespace gufo::cli {
 namespace {
@@ -97,6 +101,9 @@ private:
 // terminate handler, leaving a log that stops at event=load_started. Only
 // async-signal-safe calls are allowed here, so the line is assembled by hand
 // and written straight to the descriptor.
+#if defined(_WIN32)
+void InstallFatalSignalReporter() {}
+#else
 extern "C" void ReportFatalSignal(int number) {
   static constexpr char kPrefix[] =
       "[ERROR] [server] event=fatal_signal signal=";
@@ -137,6 +144,7 @@ void InstallFatalSignalReporter() {
     (void)::sigaction(number, &action, nullptr);
   }
 }
+#endif
 
 // Installs a terminate handler that names the reason before the process dies.
 // A HIP or driver failure during a load throws, and an exception that reaches
@@ -337,6 +345,7 @@ std::string ResolveReferenceText(const std::string& value) {
 // Build the registered voices from `--voice NAME=WAV` and the optional
 // `--voice-text NAME=<text|path>` overrides. Resolution happens after parsing
 // so the two flags may appear in any order.
+#if defined(GUFO_ENABLE_MEDIA)
 bool BuildVoicePresets(
     const std::vector<std::pair<std::string, std::string>>& voice_specs,
     const std::map<std::string, std::string>& text_specs,
@@ -403,6 +412,7 @@ bool BuildVoicePresets(
   }
   return true;
 }
+#endif  // GUFO_ENABLE_MEDIA
 
 std::optional<ReasoningOptions> ResolveReasoningDefaults(
     std::string_view mode, std::string_view effort, std::string_view preserve,
@@ -523,6 +533,7 @@ void AddSpeechOptions(ArgParser& parser, bool tts, SpeechOptions* options) {
 
 void PrintServeHelp(std::string_view program_name,
                     std::string_view subcommand) {
+#if defined(GUFO_ENABLE_MEDIA)
   if (subcommand == "image") {
     std::filesystem::path model;
     std::string name = "Qwen-Image-2.1";
@@ -577,6 +588,7 @@ void PrintServeHelp(std::string_view program_name,
     parser.PrintHelp();
     return;
   }
+#endif
 
   if (subcommand == "llm") {
     std::string model;
@@ -968,6 +980,13 @@ int RunServe(std::span<const char* const> args) {
   std::shared_ptr<server::AsrService> asr;
   std::shared_ptr<server::ImageService> images;
 
+  if (subcommand == "image" || subcommand == "video" || subcommand == "tts" ||
+      subcommand == "asr") {
+#if !defined(GUFO_ENABLE_MEDIA)
+    std::cerr << "Error: 'gufo serve " << subcommand
+              << "' is disabled in this LLM-focused build (rebuild with -DGUFO_ENABLE_MEDIA=ON).\n";
+    return 2;
+#else
   if (subcommand == "image") {
     std::filesystem::path model;
     std::string name = "Qwen-Image-2.1";
@@ -1150,6 +1169,8 @@ int RunServe(std::span<const char* const> args) {
           "model=" + asr->model_id() +
           " sessions=1 context_tokens=" + std::to_string(options.context));
     }
+  }
+#endif
   } else {
     // Default to LLM server
     std::string model;

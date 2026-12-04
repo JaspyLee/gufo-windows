@@ -1,10 +1,14 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include "src/models/qwen/hip/iu4_weights.hpp"
 
+#if defined(_WIN32)
+#include "src/core/platform/win32_compat.hpp"
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <cmath>
 #include <cstring>
@@ -46,7 +50,11 @@ struct Mapping {
   std::size_t size{0};
   ~Mapping() {
     if (base != nullptr)
+#if defined(_WIN32)
+      gufo::win32_compat::munmap_view(const_cast<std::uint8_t*>(base), size);
+#else
       munmap(const_cast<std::uint8_t*>(base), size);
+#endif
   }
 };
 
@@ -189,6 +197,20 @@ const Iu4Projection& Iu4Weights::Find(std::uint32_t layer,
 bool Iu4Weights::Load(const std::string& path, std::uint32_t layers,
                       std::string* error) {
   Release();
+#if defined(_WIN32)
+  const int fd = gufo::win32_compat::open_bin(path.c_str(), O_RDONLY);
+  if (fd < 0)
+    return Fail(error, "cannot open " + path);
+  struct _stat64 st{};
+  if (::_fstat64(fd, &st) != 0 ||
+      static_cast<std::uint64_t>(st.st_size) < kHeaderBytes) {
+    gufo::win32_compat::close_fd(fd);
+    return Fail(error, "cannot stat " + path);
+  }
+  void* mapped = gufo::win32_compat::mmap_ro(
+      static_cast<std::size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+  gufo::win32_compat::close_fd(fd);
+#else
   const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0)
     return Fail(error, "cannot open " + path);
@@ -199,6 +221,7 @@ bool Iu4Weights::Load(const std::string& path, std::uint32_t layers,
   }
   void* mapped = mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
   close(fd);
+#endif
   if (mapped == MAP_FAILED)
     return Fail(error, "cannot map " + path);
   Mapping map{static_cast<const std::uint8_t*>(mapped),

@@ -1,9 +1,13 @@
 #include "src/core/gguf_reader.hpp"
 
+#if defined(_WIN32)
+#include "src/core/platform/win32_compat.hpp"
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -62,10 +66,18 @@ bool ReadString(const std::uint8_t* data, std::size_t size, std::size_t& offset,
 
 GgufReader::~GgufReader() {
   if (owns_mmap_ && mmap_addr_ != nullptr && size_ > 0) {
+#if defined(_WIN32)
+    gufo::win32_compat::munmap_view(mmap_addr_, size_);
+#else
     munmap(mmap_addr_, size_);
+#endif
   }
   if (fd_ >= 0) {
+#if defined(_WIN32)
+    gufo::win32_compat::close_fd(fd_);
+#else
     close(fd_);
+#endif
   }
 }
 
@@ -92,10 +104,18 @@ GgufReader::GgufReader(GgufReader&& other) noexcept
 GgufReader& GgufReader::operator=(GgufReader&& other) noexcept {
   if (this != &other) {
     if (owns_mmap_ && mmap_addr_ != nullptr && size_ > 0) {
+#if defined(_WIN32)
+      gufo::win32_compat::munmap_view(mmap_addr_, size_);
+#else
       munmap(mmap_addr_, size_);
+#endif
     }
     if (fd_ >= 0) {
+#if defined(_WIN32)
+      gufo::win32_compat::close_fd(fd_);
+#else
       close(fd_);
+#endif
     }
 
     data_ = other.data_;
@@ -143,7 +163,11 @@ std::unique_ptr<GgufReader> GgufReader::OpenFile(
 
 std::unique_ptr<GgufReader> GgufReader::OpenSingleFile(
     const std::filesystem::path& path, std::string* error_msg) {
+#if defined(_WIN32)
+  const int fd = ::_wopen(path.c_str(), _O_RDONLY | _O_BINARY);
+#else
   const int fd = open(path.c_str(), O_RDONLY);
+#endif
   if (fd < 0) {
     if (error_msg != nullptr) {
       *error_msg = "Failed to open file: " + path.string();
@@ -151,6 +175,27 @@ std::unique_ptr<GgufReader> GgufReader::OpenSingleFile(
     return nullptr;
   }
 
+#if defined(_WIN32)
+  struct _stat64 sb{};
+  if (::_fstat64(fd, &sb) != 0 || sb.st_size <= 0) {
+    gufo::win32_compat::close_fd(fd);
+    if (error_msg != nullptr) {
+      *error_msg = "Invalid or empty file: " + path.string();
+    }
+    return nullptr;
+  }
+
+  const auto size = static_cast<std::size_t>(sb.st_size);
+  void* const addr =
+      gufo::win32_compat::mmap_ro(size, PROT_READ, MAP_PRIVATE, fd, 0);
+  if (addr == MAP_FAILED) {
+    gufo::win32_compat::close_fd(fd);
+    if (error_msg != nullptr) {
+      *error_msg = "Failed to mmap file: " + path.string();
+    }
+    return nullptr;
+  }
+#else
   struct stat sb{};
   if (fstat(fd, &sb) != 0 || sb.st_size <= 0) {
     close(fd);
@@ -170,6 +215,7 @@ std::unique_ptr<GgufReader> GgufReader::OpenSingleFile(
     return nullptr;
   }
   (void)madvise(addr, size, MADV_SEQUENTIAL);
+#endif
 
   auto reader = std::unique_ptr<GgufReader>(new GgufReader());
   reader->mmap_addr_ = addr;

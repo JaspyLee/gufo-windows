@@ -174,7 +174,7 @@ __global__ void __launch_bounds__(256)
         bytes[b] = static_cast<std::uint8_t>(c0 | (c1 << 4));
       }
       uint4 w;
-      std::memcpy(&w, bytes, 16);
+      __builtin_memcpy(&w, bytes, 16);
       const std::size_t dst =
           ((static_cast<std::size_t>(ee) * (rows >> 4) + (row >> 4)) * 4 + q) *
               256 +

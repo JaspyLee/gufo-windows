@@ -1,9 +1,11 @@
 #include "src/models/inkling/gpu/engine.hpp"
 
-#include <dirent.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#if !defined(_WIN32)
+#include <dirent.h>
 #include <sys/resource.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -1656,7 +1658,7 @@ __global__ void EmuWeights(const std::uint8_t* src, std::uint8_t* dst, int k,
     dr[kb * 256 + t] = static_cast<std::uint8_t>(static_cast<std::int8_t>(q));
     if ((t & 31) == 0) {
       const __half hs = __float2half(quant ? s : amax / 127.0F);
-      std::memcpy(dr + k + j * 2, &hs, 2);
+      __builtin_memcpy(dr + k + j * 2, &hs, 2);
     }
     __syncthreads();
   }
@@ -2252,8 +2254,8 @@ __global__ void __launch_bounds__(WAVES * 32)
         const int dist = dmin + nt * 16 + (lane & 15);
         const int idx = (dist < 0 || dist >= a.extent) ? a.extent : dist;
         V16h bt;
-        std::memcpy(&bt, bias + static_cast<std::size_t>(idx) * kFlashRel,
-                    sizeof(V16h));
+        __builtin_memcpy(&bt, bias + static_cast<std::size_t>(idx) * kFlashRel,
+                         sizeof(V16h));
         V8f z = {};
         z = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(rf, bt, z);
         for (int i = 0; i < 8; ++i)
@@ -2266,7 +2268,7 @@ __global__ void __launch_bounds__(WAVES * 32)
     for (int c = 0; c < 8; ++c) {
       for (int ni = 0; ni < 4; ++ni) {
         V16h bf;
-        std::memcpy(&bf, &Ks[ni * 16 + (lane & 15)][c * 16], sizeof(V16h));
+        __builtin_memcpy(&bf, &Ks[ni * 16 + (lane & 15)][c * 16], sizeof(V16h));
         sc[ni] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qf[c], bf, sc[ni]);
       }
     }
@@ -2323,11 +2325,11 @@ __global__ void __launch_bounds__(WAVES * 32)
     __builtin_amdgcn_wave_barrier();
     for (int c = 0; c < 4; ++c) {
       V16h pf;
-      std::memcpy(&pf, &PZ[wave][(lane & 15) * kPStride + c * 16],
-                  sizeof(V16h));
+      __builtin_memcpy(&pf, &PZ[wave][(lane & 15) * kPStride + c * 16],
+                       sizeof(V16h));
       for (int ni = 0; ni < 8; ++ni) {
         V16h vf;
-        std::memcpy(&vf, &Vt[ni * 16 + (lane & 15)][c * 16], sizeof(V16h));
+        __builtin_memcpy(&vf, &Vt[ni * 16 + (lane & 15)][c * 16], sizeof(V16h));
         o[ni] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pf, vf, o[ni]);
       }
     }
@@ -2960,11 +2962,13 @@ public:
   static inline std::atomic<std::size_t> mapped_bytes{0};
   static std::size_t OpenFiles() {
     std::size_t n = 0;
+#if !defined(_WIN32)
     if (DIR* d = opendir("/proc/self/fd")) {
       while (readdir(d) != nullptr)
         ++n;
       closedir(d);
     }
+#endif
     return n;
   }
   struct Region {
@@ -2985,12 +2989,14 @@ public:
       // usual soft limit of 1024 the driver reports "out of memory" for a 2 MB
       // request once about 1000 chunk runs are mapped. Lift it to the hard
       // limit.
+#if !defined(_WIN32)
       rlimit limit{};
       if (getrlimit(RLIMIT_NOFILE, &limit) == 0 &&
           limit.rlim_cur < limit.rlim_max) {
         limit.rlim_cur = limit.rlim_max;
         (void)setrlimit(RLIMIT_NOFILE, &limit);
       }
+#endif
       int dev = 0;
       int ok = 0;
       return hipGetDevice(&dev) == hipSuccess &&

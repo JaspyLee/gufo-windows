@@ -1,6 +1,6 @@
 #include "src/core/diagnostics/allocation_benchmark.h"
 
-#if defined(ENGINE_ENABLE_HIP)
+#if defined(ENGINE_ENABLE_HIP) && !defined(_WIN32)
 
 #include <fcntl.h>
 #include <sched.h>
@@ -1199,4 +1199,22 @@ AllocationBenchmarkReport RunHipAllocationBenchmark(
 
 }  // namespace gufo::diagnostics
 
+#elif defined(ENGINE_ENABLE_HIP) && defined(_WIN32)
+namespace gufo::diagnostics {
+AllocationBenchmarkReport RunHipAllocationBenchmark(
+    const AllocationBenchmarkOptions& options,
+    const SystemInventory& inventory,
+    const MachineFingerprint& fingerprint) {
+  AllocationBenchmarkReport report;
+  report.options = options;
+  report.inventory = inventory;
+  report.fingerprint = fingerprint;
+  report.fingerprint_id = fingerprint.fingerprint_id;
+  report.limitations = {
+      "HIP allocation path benchmark uses Linux memfd/mincore and is not "
+      "implemented on Windows.",
+  };
+  return report;
+}
+}  // namespace gufo::diagnostics
 #endif  // defined(ENGINE_ENABLE_HIP)

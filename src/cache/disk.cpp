@@ -1,5 +1,8 @@
 #include "src/cache/disk.hpp"
 
+#if defined(_WIN32)
+#include "src/core/platform/win32_compat.hpp"
+#else
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/fs.h>
@@ -7,6 +10,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -28,6 +32,39 @@ struct DiskAvailability {
 };
 }  // namespace detail
 namespace {
+#if defined(_WIN32)
+using StatBuf = gufo::win32_compat::StatInfo;
+inline int close(int fd) noexcept { return gufo::win32_compat::close_fd(fd); }
+inline int fsync(int fd) noexcept { return gufo::win32_compat::fsync_fd(fd); }
+inline ssize_t read(int fd, void* buf, std::size_t n) noexcept {
+  return gufo::win32_compat::read_fd(fd, buf, n);
+}
+inline ssize_t write(int fd, const void* buf, std::size_t n) noexcept {
+  return gufo::win32_compat::write_fd(fd, buf, n);
+}
+inline int openat(int dirfd, const char* name, int flags,
+                  int mode = 0644) noexcept {
+  return gufo::win32_compat::openat_compat(dirfd, name, flags, mode);
+}
+inline int mkdirat(int dirfd, const char* name, int mode) noexcept {
+  return gufo::win32_compat::mkdirat_compat(dirfd, name, mode);
+}
+inline int unlinkat(int dirfd, const char* name, int flags) noexcept {
+  return gufo::win32_compat::unlinkat_compat(dirfd, name, flags);
+}
+inline int fstat(int fd, StatBuf* st) noexcept {
+  return gufo::win32_compat::fstat_compat(fd, st);
+}
+inline int fstatat(int dirfd, const char* name, StatBuf* st,
+                   int flags) noexcept {
+  return gufo::win32_compat::fstatat_compat(dirfd, name, st, flags);
+}
+inline int flock(int fd, int op) noexcept {
+  return gufo::win32_compat::flock_compat(fd, op);
+}
+#else
+using StatBuf = struct stat;
+#endif
 template<class F>
 struct Finally {
   F action;
@@ -253,6 +290,20 @@ Fd DirectoryAt(int parent, const char* name) {
 }
 template<typename F>
 void Scan(int fd, F visit) {
+#if defined(_WIN32)
+  std::vector<std::string> names;
+  if (!gufo::win32_compat::list_dir_entries(fd, &names))
+    IoError("scan cache directory");
+  for (const auto& name : names) {
+    if (name == "." || name == "..")
+      continue;
+    StatBuf st{};
+    if (fstatat(fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) < 0)
+      IoError("stat cache file");
+    if (S_ISREG(st.st_mode) && st.st_size >= 0)
+      visit(name, st);
+  }
+#else
   const int copy = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (copy < 0)
     IoError("open cache scan");
@@ -274,12 +325,13 @@ void Scan(int fd, F visit) {
     const std::string name(entry->d_name);
     if (name == "." || name == "..")
       continue;
-    struct stat st{};
+    StatBuf st{};
     if (fstatat(fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) < 0)
       IoError("stat cache file");
     if (S_ISREG(st.st_mode) && st.st_size >= 0)
       visit(name, st);
   }
+#endif
 }
 std::optional<DiskFileId> ParseName(const std::string& name) {
   if (name.size() != 36 || name.substr(32) != ".bin")
@@ -300,7 +352,7 @@ std::optional<DiskFileId> ParseName(const std::string& name) {
   }
   return id;
 }
-bool Regular(const struct stat& st) {
+bool Regular(const StatBuf& st) {
   return S_ISREG(st.st_mode) && st.st_size >= 0 && st.st_nlink == 1;
 }
 }  // namespace
@@ -447,9 +499,9 @@ struct DiskStore::Impl {
   mutable std::mutex index_mutex;
   mutable std::mutex stats_mutex;
   struct FileIdentity {
-    dev_t device;
-    ino_t inode;
-    off_t size;
+    std::uint64_t device;
+    std::uint64_t inode;
+    std::int64_t size;
     timespec modified, changed;
     std::uint64_t checksum;
     bool operator==(const FileIdentity& b) const {
@@ -497,6 +549,7 @@ struct DiskStore::Impl {
     // any checkpoint can rely on these directory entries.
     for (int fd : {version.Get(), root.Get()})
       SyncFd(fd);
+#if !defined(_WIN32)
     Fd ancestor(openat(root.Get(), "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     for (;;) {
       if (ancestor.Get() < 0)
@@ -504,7 +557,7 @@ struct DiskStore::Impl {
       SyncFd(ancestor.Get());
       Fd parent(
           openat(ancestor.Get(), "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-      struct stat a{}, b{};
+      StatBuf a{}, b{};
       if (parent.Get() < 0 || fstat(ancestor.Get(), &a) < 0 ||
           fstat(parent.Get(), &b) < 0)
         IoError("stat cache parent");
@@ -512,18 +565,19 @@ struct DiskStore::Impl {
         break;
       ancestor.Swap(parent);
     }
+#endif
     CleanupLegacy();
     std::size_t manifest_count{};
     for (const int directory :
          {manifests.Get(), chunks.Get(), private_files.Get()})
-      Scan(directory, [&](const std::string& name, const struct stat& st) {
+      Scan(directory, [&](const std::string& name, const StatBuf& st) {
         if (ParseName(name)) {
           stats.managed_bytes = Add(stats.managed_bytes, st.st_size);
           if (directory == manifests.Get())
             ++manifest_count;
         }
       });
-    Scan(temporary.Get(), [&](const std::string& name, const struct stat& st) {
+    Scan(temporary.Get(), [&](const std::string& name, const StatBuf& st) {
       if (ParseName(name))
         stats.managed_bytes = Add(stats.managed_bytes, st.st_size);
     });
@@ -541,7 +595,7 @@ struct DiskStore::Impl {
       entry_capacity = entry_reservation.Convert();
       entries.swap(allocated);
     }
-    Scan(manifests.Get(), [&](const std::string& name, const struct stat& st) {
+    Scan(manifests.Get(), [&](const std::string& name, const StatBuf& st) {
       auto id = ParseName(name);
       if (!id)
         return;
@@ -677,7 +731,7 @@ struct DiskStore::Impl {
       IoError("sync cache file/directory");
   }
   void Remove(int directory, const std::string& name) {
-    struct stat st{};
+    StatBuf st{};
     if (fstatat(directory, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) < 0) {
       if (errno == ENOENT)
         return;
@@ -752,9 +806,16 @@ struct DiskStore::Impl {
   }
   void Rename(int target, const std::string& name) {
     CostTimer timer(publication_stats.filesystem_ns);
+#if defined(_WIN32)
+    if (gufo::win32_compat::renameat_compat(temporary.Get(), name.c_str(),
+                                            target, name.c_str(),
+                                            RENAME_NOREPLACE) < 0)
+      IoError("publish cache file");
+#else
     if (syscall(SYS_renameat2, temporary.Get(), name.c_str(), target,
                 name.c_str(), RENAME_NOREPLACE) < 0)
       IoError("publish cache file");
+#endif
   }
   void WriteFile(int fd, std::span<const std::uint8_t> bytes) {
     while (!bytes.empty()) {
@@ -788,7 +849,7 @@ struct DiskStore::Impl {
   }
   bool Exists(int directory, const std::string& name) {
     CostTimer timer(publication_stats.filesystem_ns);
-    struct stat st{};
+    StatBuf st{};
     if (fstatat(directory, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0)
       return true;
     if (errno != ENOENT)
@@ -847,7 +908,7 @@ struct DiskStore::Impl {
         }
     }
     int descriptor;
-    struct stat st{};
+    StatBuf st{};
     {
       CostTimer timer(publication_stats.filesystem_ns);
       descriptor = openat(directory, DiskFileName(payload.file).c_str(),
@@ -893,7 +954,7 @@ struct DiskStore::Impl {
       }
       remaining -= n;
     }
-    struct stat after{};
+    StatBuf after{};
     int final_status;
     {
       CostTimer timer(publication_stats.filesystem_ns);
@@ -1155,8 +1216,12 @@ struct DiskStore::Impl {
     if (root_path.empty())
       root_path = ".";
     std::filesystem::create_directories(root_path);
+#if defined(_WIN32)
+    const int fd = gufo::win32_compat::open_dir(root_path);
+#else
     const int fd = open(root_path.c_str(),
                         O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+#endif
     if (fd < 0)
       IoError("open cache directory " + path.string());
     return Fd(fd);
@@ -1165,7 +1230,7 @@ struct DiskStore::Impl {
     Fd lock(openat(root, "LOCK",
                    O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
                    0600));
-    struct stat st{};
+    StatBuf st{};
     if (lock.Get() < 0 || fstat(lock.Get(), &st) < 0 || !Regular(st))
       throw std::runtime_error("invalid cache ownership lock in " +
                                path.string());
@@ -1177,14 +1242,14 @@ struct DiskStore::Impl {
     return lock;
   }
   void CleanupLegacy() {
-    Scan(root.Get(), [&](const std::string& name, const struct stat& st) {
+    Scan(root.Get(), [&](const std::string& name, const StatBuf& st) {
       if (!Regular(st))
         return;
       bool managed = name.starts_with(".tmp-");
       if (!managed && name.ends_with(".kvc")) {
         const Fd file(openat(root.Get(), name.c_str(),
                              O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
-        struct stat current{};
+        StatBuf current{};
         if (file.Get() < 0 || fstat(file.Get(), &current) < 0 ||
             !Regular(current))
           return;
@@ -1213,13 +1278,13 @@ struct DiskStore::Impl {
       }
     });
   }
-  DurableEntry ReadManifest(const std::string& name, const struct stat& found) {
+  DurableEntry ReadManifest(const std::string& name, const StatBuf& found) {
     if (!Regular(found) || found.st_size < 20 ||
         std::uint64_t(found.st_size) > kMaxManifestBytes)
       Invalid();
     const Fd file(openat(manifests.Get(), name.c_str(),
                          O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
-    struct stat st{};
+    StatBuf st{};
     if (file.Get() < 0 || fstat(file.Get(), &st) < 0 || !Regular(st) ||
         st.st_size != found.st_size)
       Invalid();
@@ -1266,7 +1331,7 @@ struct DiskStore::Impl {
   }
   bool Check(int directory, const DiskPayload& p) {
     ++stats.dependency_stats;
-    struct stat st{};
+    StatBuf st{};
     return fstatat(directory, DiskFileName(p.file).c_str(), &st,
                    AT_SYMLINK_NOFOLLOW) == 0 &&
            Regular(st) && std::uint64_t(st.st_size) == p.bytes;
@@ -1400,7 +1465,7 @@ DiskReadStats DiskStore::ReadPayload(
       private_file ? impl_->private_files.Get() : impl_->chunks.Get();
   Fd file(openat(directory, DiskFileName(payload.file).c_str(),
                  O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
-  struct stat before{}, after{};
+  StatBuf before{}, after{};
   if (file.Get() < 0 || fstat(file.Get(), &before) < 0 || !Regular(before) ||
       std::uint64_t(before.st_size) != payload.bytes)
     impl_->DependencyFailure(private_file, payload.file);

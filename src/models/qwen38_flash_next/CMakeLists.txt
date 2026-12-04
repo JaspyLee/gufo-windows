@@ -22,7 +22,7 @@ target_link_libraries(gufo_qwen38_flash_next_reference PUBLIC
 # The reference decodes every weight on the fly; unoptimized it is unusable
 # even as an oracle, so it keeps -O2 in every configuration.
 set_source_files_properties(cpu_ops.cpp reference.cpp
-  PROPERTIES COMPILE_OPTIONS "-O2")
+  PROPERTIES COMPILE_OPTIONS "${GUFO_CLANG_OPTION}-O2")
 
 if (ENGINE_ENABLE_HIP)
   set(QFN_ROCM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/kernels/rocm")
@@ -49,7 +49,7 @@ if (ENGINE_ENABLE_HIP)
   target_compile_definitions(gufo_qwen38_flash_next_mmq PRIVATE
     GGML_HIP_NO_VMM)
   target_compile_options(gufo_qwen38_flash_next_mmq PRIVATE
-    $<$<COMPILE_LANGUAGE:HIP>:-O3;-ffast-math;-fno-finite-math-only;-Wno-unused-value;-Wno-unused-command-line-argument>)
+    $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-O3;${GUFO_CLANG_OPTION}-ffast-math;${GUFO_CLANG_OPTION}-fno-finite-math-only;-Wno-unused-value;-Wno-unused-command-line-argument>)
   target_include_directories(gufo_qwen38_flash_next_mmq SYSTEM PUBLIC ${QFN_MMQ_DIR})
   target_link_libraries(gufo_qwen38_flash_next_mmq PUBLIC hip::host roc::hipblas)
 
@@ -77,10 +77,7 @@ if (ENGINE_ENABLE_HIP)
   # The engine references NpuGemm's members unconditionally, so exactly one of
   # the real kernels/rocm/npu_gemm.cpp (NPU on) or the null-object
   # kernels/rocm/npu_gemm_stub.cpp (NPU off) is compiled to define them.
-  option(GUFO_ENABLE_NPU "Offload dense prefill work to the XDNA2 NPU" OFF)
   if (GUFO_ENABLE_NPU)
-    set(GUFO_XRT_INCLUDE_DIR "" CACHE PATH "Directory holding xrt/xrt_bo.h")
-    set(GUFO_XRT_LIB_DIR "/opt/xilinx/xrt/lib" CACHE PATH "XRT runtime libraries")
     if (NOT EXISTS "${GUFO_XRT_INCLUDE_DIR}/xrt/xrt_bo.h")
       message(FATAL_ERROR "GUFO_ENABLE_NPU needs GUFO_XRT_INCLUDE_DIR with xrt/xrt_bo.h")
     endif()
@@ -88,8 +85,7 @@ if (ENGINE_ENABLE_HIP)
       ${QFN_ROCM_DIR}/qwen27b_npu_ffn.cpp)
     target_include_directories(gufo_qwen38_flash_next PRIVATE ${GUFO_XRT_INCLUDE_DIR})
     target_compile_definitions(gufo_qwen38_flash_next PUBLIC GUFO_NPU=1)
-    target_link_libraries(gufo_qwen38_flash_next PUBLIC
-      ${GUFO_XRT_LIB_DIR}/libxrt_coreutil.so.2 ${GUFO_XRT_LIB_DIR}/libxrt_core.so.2)
+    target_link_libraries(gufo_qwen38_flash_next PUBLIC ${GUFO_XRT_LIBS})
   else()
     target_sources(gufo_qwen38_flash_next PRIVATE ${QFN_ROCM_DIR}/npu_gemm_stub.cpp)
   endif()
@@ -97,8 +93,8 @@ if (ENGINE_ENABLE_HIP)
     PROPERTIES COMPILE_OPTIONS "-mwavefrontsize64")
   target_compile_definitions(gufo_qwen38_flash_next PRIVATE QFN_ROCM_BUILD=1)
   target_compile_options(gufo_qwen38_flash_next PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O2>
-    $<$<COMPILE_LANGUAGE:HIP>:-O3;-ffast-math;-fno-finite-math-only;-Wno-unused-command-line-argument>)
+    $<$<COMPILE_LANGUAGE:CXX>:${GUFO_CLANG_OPTION}-O2>
+    $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-O3;${GUFO_CLANG_OPTION}-ffast-math;${GUFO_CLANG_OPTION}-fno-finite-math-only;-Wno-unused-command-line-argument>)
   target_include_directories(gufo_qwen38_flash_next SYSTEM PUBLIC
     ${HIPCUB_INCLUDE_DIR}
     ${ROCPRIM_INCLUDE_DIR}

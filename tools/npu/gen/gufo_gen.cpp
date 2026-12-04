@@ -1,7 +1,13 @@
+#if defined(_WIN32)
+#include "src/core/platform/win32_compat.hpp"
+#include <malloc.h>
+#define setenv gufo::win32_compat::setenv_compat
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <immintrin.h>
 #include <omp.h>
@@ -3250,6 +3256,14 @@ int FfnBench(const char* prog_dir, std::uint32_t H, std::uint32_t I, bool int4) 
     if (const char* hm = std::getenv("FFN_HUGE")) {
       // weights in 2 MB pages (hm = "thp": transparent huge pages via madvise, "hugetlb": reserved huge pages): fewer IOMMU translations per stream
       const std::size_t bytes = ((gu_b + dn_b) + (2u << 20) - 1) & ~std::size_t{(2u << 20) - 1};
+#if defined(_WIN32)
+      (void)hm;
+      void* mem = _aligned_malloc(bytes, 2u << 20);
+      if (!mem) {
+        std::fprintf(stderr, "huge allocation failed\n");
+        return 1;
+      }
+#else
       void* mem = std::string(hm) == "hugetlb" ? mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0)
                                                : aligned_alloc(2u << 20, bytes);
       if (mem == MAP_FAILED || !mem) {
@@ -3257,6 +3271,7 @@ int FfnBench(const char* prog_dir, std::uint32_t H, std::uint32_t I, bool int4) 
         return 1;
       }
       if (std::string(hm) == "thp") madvise(mem, bytes, MADV_HUGEPAGE);
+#endif
       std::memset(mem, 0, bytes);
       w[i].host = static_cast<std::uint8_t*>(mem);
       w[i].bytes = gu_b + dn_b;

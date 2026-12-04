@@ -596,9 +596,15 @@ static int hip_ok(hipError_t err, const char *what) {
 }
 
 static double hip_wall_sec(void) {
+#if defined(_WIN32)
+    return std::chrono::duration<double>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1.0e-9;
+#endif
 }
 
 static int hip_model_load_progress_enabled(void) {
@@ -618,7 +624,11 @@ static void hip_model_load_progress_note(uint64_t cached_bytes) {
     const double now = hip_wall_sec();
     if (!g_model_load_progress_started) {
         g_model_load_progress_started = 1;
+#if defined(_WIN32)
+        g_model_load_progress_tty = 0;
+#else
         g_model_load_progress_tty = isatty(STDERR_FILENO) != 0;
+#endif
         g_model_load_progress_next = (g_model_load_progress_tty ? 2ull : 16ull) *
                                      1024ull * 1024ull * 1024ull;
         g_model_load_progress_last = now;

@@ -1,14 +1,32 @@
 cmake_minimum_required(VERSION 3.21)
 project(gufo LANGUAGES C CXX)
-if (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
-  message(FATAL_ERROR "Gufo requires Linux x86-64 with an AMD gfx1151 GPU")
+if (NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|Windows)$"
+    OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+  message(FATAL_ERROR "Gufo requires Linux or Windows x86-64 with an AMD gfx1151 GPU")
+endif()
+if (WIN32)
+  add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN PSAPI_VERSION=2 _CRT_SECURE_NO_WARNINGS)
+  if (CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX,HIP>:/Zc:__cplusplus>)
+  endif()
 endif()
 if (NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
 endif()
+if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
+    AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+  set(GUFO_CLANG_OPTION "/clang:")
+else()
+  set(GUFO_CLANG_OPTION "")
+endif()
 set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 option(BUILD_TESTING "Build correctness tests" OFF)
 option(GUFO_BUILD_TOOLS "Build development benchmarks and tuning tools" OFF)
+if (WIN32)
+  option(GUFO_ENABLE_MEDIA "Build video, TTS, ASR, and image generation models" OFF)
+else()
+  option(GUFO_ENABLE_MEDIA "Build video, TTS, ASR, and image generation models" ON)
+endif()
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS ON)
@@ -35,13 +53,58 @@ find_package(Threads REQUIRED)
 find_package(CURL REQUIRED)
 find_package(PNG REQUIRED)
 find_package(JPEG REQUIRED)
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(WEBP REQUIRED IMPORTED_TARGET libwebp)
+find_package(WebP CONFIG QUIET)
+if (TARGET WebP::webp)
+  set(GUFO_WEBP_TARGET WebP::webp)
+else()
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(WEBP REQUIRED IMPORTED_TARGET libwebp)
+  set(GUFO_WEBP_TARGET PkgConfig::WEBP)
+endif()
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 set(GUFO_FFMPEG_EXECUTABLE "ffmpeg" CACHE STRING
   "FFmpeg executable used for generated media")
 set(GUFO_FFPROBE_EXECUTABLE "ffprobe" CACHE STRING
   "FFprobe executable used to validate generated media")
+
+# Unified XRT target for NPU prefill offload (GUFO_ENABLE_NPU) and standalone
+# pure-NPU engine (GUFO_BUILD_NPU_ENGINE) on both Linux and Windows.
+option(GUFO_ENABLE_NPU "Offload dense prefill work to the XDNA2 NPU" OFF)
+option(GUFO_BUILD_NPU_ENGINE "Build gufo-npu, the GPU-free NPU engine" OFF)
+if (GUFO_ENABLE_NPU OR GUFO_BUILD_NPU_ENGINE)
+  set(GUFO_XRT_INCLUDE_DIR "" CACHE PATH "Directory holding xrt/xrt_bo.h")
+  set(GUFO_XRT_LIB_DIR "" CACHE PATH "XRT runtime libraries")
+  set(_GUFO_XRT_HINTS /opt/xilinx/xrt D:/sdk/xrt/xrt_sdk/xrt C:/xrt/xrt_sdk/xrt)
+  if (DEFINED ENV{XILINX_XRT} AND NOT "$ENV{XILINX_XRT}" STREQUAL "")
+    list(PREPEND _GUFO_XRT_HINTS "$ENV{XILINX_XRT}")
+  endif()
+  if (NOT EXISTS "${GUFO_XRT_INCLUDE_DIR}/xrt/xrt_bo.h")
+    find_path(_GUFO_FOUND_XRT_INC NAMES xrt/xrt_bo.h
+      HINTS ${_GUFO_XRT_HINTS} PATH_SUFFIXES include)
+    if (_GUFO_FOUND_XRT_INC)
+      set(GUFO_XRT_INCLUDE_DIR "${_GUFO_FOUND_XRT_INC}" CACHE PATH "Directory holding xrt/xrt_bo.h" FORCE)
+    endif()
+  endif()
+  if (NOT EXISTS "${GUFO_XRT_INCLUDE_DIR}/xrt/xrt_bo.h")
+    message(FATAL_ERROR "NPU build needs GUFO_XRT_INCLUDE_DIR with xrt/xrt_bo.h")
+  endif()
+  if (WIN32)
+    find_library(GUFO_XRT_COREUTIL_LIB NAMES xrt_coreutil
+      HINTS "${GUFO_XRT_LIB_DIR}" ${_GUFO_XRT_HINTS} PATH_SUFFIXES lib lib64 REQUIRED)
+    add_library(GUFO::xrt_coreutil UNKNOWN IMPORTED)
+    set_target_properties(GUFO::xrt_coreutil PROPERTIES
+      IMPORTED_LOCATION "${GUFO_XRT_COREUTIL_LIB}"
+      INTERFACE_INCLUDE_DIRECTORIES "${GUFO_XRT_INCLUDE_DIR}")
+    set(GUFO_XRT_LIBS GUFO::xrt_coreutil)
+  else()
+    if (NOT GUFO_XRT_LIB_DIR)
+      set(GUFO_XRT_LIB_DIR "/opt/xilinx/xrt/lib")
+    endif()
+    set(GUFO_XRT_LIBS
+      ${GUFO_XRT_LIB_DIR}/libxrt_coreutil.so.2
+      ${GUFO_XRT_LIB_DIR}/libxrt_core.so.2)
+  endif()
+endif()
 
 # CPU-only builds exist for host checks; production targets gfx1151 only.
 option(ENGINE_ENABLE_HIP "Build the gfx1151 HIP backend" ON)
@@ -56,6 +119,13 @@ endif()
 
 if (ENGINE_ENABLE_HIP)
   enable_language(HIP)
+  if (WIN32)
+    string(REPLACE "/Ob1" "/Ob2" CMAKE_HIP_FLAGS_RELWITHDEBINFO "${CMAKE_HIP_FLAGS_RELWITHDEBINFO}")
+    string(REPLACE "/Ob1" "/Ob2" CMAKE_HIP_FLAGS_MINSIZEREL "${CMAKE_HIP_FLAGS_MINSIZEREL}")
+    string(REPLACE "/O2" "/O2 /clang:-O3" CMAKE_HIP_FLAGS_RELWITHDEBINFO "${CMAKE_HIP_FLAGS_RELWITHDEBINFO}")
+    string(REPLACE "/O2" "/O2 /clang:-O3" CMAKE_HIP_FLAGS_RELEASE "${CMAKE_HIP_FLAGS_RELEASE}")
+    string(REPLACE "/Fo<OBJECT>" "-o <OBJECT>" CMAKE_HIP_COMPILE_OBJECT "${CMAKE_HIP_COMPILE_OBJECT}")
+  endif()
   find_package(hip REQUIRED)
   find_package(hipblas REQUIRED)
   find_package(hipblaslt REQUIRED)
@@ -65,7 +135,49 @@ if (ENGINE_ENABLE_HIP)
   find_path(ROCPRIM_INCLUDE_DIR rocprim/rocprim.hpp REQUIRED)
   find_path(ROCWMMA_INCLUDE_DIR rocwmma/rocwmma.hpp REQUIRED)
   message(STATUS "gufo: HIP target ${CMAKE_HIP_ARCHITECTURES}")
+  if (WIN32)
+    # TheRock's HIP headers must precede third-party SDKs (e.g. Windows XRT SDK
+    # bundles legacy hip/ headers under include/hip that shadow ROCm 10.1).
+    include_directories(BEFORE SYSTEM "${ROCM_PATH}/include")
+    file(GLOB GUFO_HIP_RUNTIME_DLLS "${ROCM_PATH}/bin/*.dll")
+  endif()
 endif()
+
+function(gufo_stage_runtime_dlls target)
+  if (WIN32)
+    if (ENGINE_ENABLE_HIP AND GUFO_HIP_RUNTIME_DLLS)
+      add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${GUFO_HIP_RUNTIME_DLLS} $<TARGET_FILE_DIR:${target}>)
+      foreach(data_dir rocblas hipblaslt)
+        if (EXISTS "${ROCM_PATH}/bin/${data_dir}")
+          add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_directory
+                    "${ROCM_PATH}/bin/${data_dir}"
+                    "$<TARGET_FILE_DIR:${target}>/${data_dir}")
+        endif()
+      endforeach()
+    endif()
+    # Stage vcpkg runtime DLLs (curl, openssl, icu, libpng, jpeg, webp, zlib).
+    if (DEFINED ENV{VCPKG_ROOT})
+      file(TO_CMAKE_PATH "$ENV{VCPKG_ROOT}" GUFO_VCPKG_ROOT_DIR)
+      file(GLOB GUFO_VCPKG_DLLS "${GUFO_VCPKG_ROOT_DIR}/installed/x64-windows/bin/*.dll")
+      if (GUFO_VCPKG_DLLS)
+        add_custom_command(TARGET ${target} POST_BUILD
+          COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                  ${GUFO_VCPKG_DLLS} $<TARGET_FILE_DIR:${target}>)
+      endif()
+    endif()
+    # Stage libomp140.x86_64.dll if available alongside ROCm or local Gufo install.
+    foreach(omp_cand "${ROCM_PATH}/lib/llvm/bin/libomp.dll" "${ROCM_PATH}/bin/libomp140.x86_64.dll" "D:/LocalAI/gufo/libomp140.x86_64.dll")
+      if (EXISTS "${omp_cand}")
+        add_custom_command(TARGET ${target} POST_BUILD
+          COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                  "${omp_cand}" $<TARGET_FILE_DIR:${target}>)
+      endif()
+    endforeach()
+  endif()
+endfunction()
 
 if (ENGINE_ENABLE_HIP)
   add_subdirectory(src/models/deepseek_v4_flash)
@@ -81,7 +193,7 @@ add_subdirectory(src/models/inkling)
 # Qwen3.8-Flash-Next — model-private CPU reference plus ROCm runtime.
 add_subdirectory(src/models/qwen38_flash_next)
 
-# Qwen3-TTS — CPU reference + HIP kernels (CustomVoice 12Hz).
+# GLM-5.3 Flash
 add_subdirectory(src/models/glm53_flash)
 
 # Ling-3.2-Air (`bailingmoe3`) — CPU reference and artifact validation.
@@ -90,24 +202,36 @@ add_subdirectory(src/models/ling32)
 # Raon-1 mini (`raon1`) — RDA + NoPE MLA hybrid MoE with mHC residuals.
 add_subdirectory(src/models/raon1)
 
-add_subdirectory(src/models/qwen3_tts)
-
-# Qwen3-ASR — model-private 1.7B speech recognition runtime.
-add_subdirectory(src/models/qwen3_asr)
+if (GUFO_ENABLE_MEDIA)
+  add_subdirectory(src/models/qwen3_tts)
+  add_subdirectory(src/models/qwen3_asr)
+endif()
 
 # Compiler warnings and sanitizers
 option(GUFO_ENABLE_WARNINGS "Enable compiler warnings" ON)
 option(GUFO_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 
 if (GUFO_ENABLE_WARNINGS)
-  if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  if (CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    add_compile_options(/W3 -Wno-deprecated-declarations -Wno-unused-command-line-argument)
+  elseif (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_compile_options(-Wall -Wextra -Wpedantic)
   endif()
 endif()
 
-if (GUFO_ENABLE_SANITIZERS)
+if (GUFO_ENABLE_SANITIZERS AND NOT WIN32)
   add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
   add_link_options(-fsanitize=address,undefined)
+endif()
+
+if (WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  execute_process(COMMAND "${CMAKE_CXX_COMPILER}" /clang:-print-runtime-dir
+                  OUTPUT_VARIABLE GUFO_CLANG_RT_DIR
+                  OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+  set(GUFO_CLANG_RT_BUILTINS "${GUFO_CLANG_RT_DIR}/clang_rt.builtins-x86_64.lib")
+  if (EXISTS "${GUFO_CLANG_RT_BUILTINS}")
+    add_link_options("${GUFO_CLANG_RT_BUILTINS}")
+  endif()
 endif()
 
 add_subdirectory(src/cache)
@@ -172,18 +296,6 @@ add_library(gufo_core STATIC
   src/core/json_schema_lexeme.cpp
   src/core/json_schema_regex.cpp
   src/core/sampling.cpp
-  src/models/minimax_h3/audio_vae.cpp
-  src/models/minimax_h3/denoiser.cpp
-  src/models/minimax_h3/dit.cpp
-  src/models/minimax_h3/generation.cpp
-  src/models/minimax_h3/json.cpp
-  src/models/minimax_h3/media.cpp
-  src/models/minimax_h3/prompt_encoder.cpp
-  src/models/minimax_h3/runtime.cpp
-  src/models/minimax_h3/sampling.cpp
-  src/models/minimax_h3/sha256.cpp
-  src/models/minimax_h3/tokenizer.cpp
-  src/models/minimax_h3/video_vae.cpp
   src/testing/compare/logit_comparator.cpp
   src/eval/dataset.cpp
   src/eval/extract.cpp
@@ -192,19 +304,40 @@ add_library(gufo_core STATIC
   src/core/quant/ggml_dequant.cpp
   src/core/quant/ggml_gemm.cpp
 )
+if (GUFO_ENABLE_MEDIA)
+  target_sources(gufo_core PRIVATE
+    src/models/minimax_h3/audio_vae.cpp
+    src/models/minimax_h3/denoiser.cpp
+    src/models/minimax_h3/dit.cpp
+    src/models/minimax_h3/generation.cpp
+    src/models/minimax_h3/json.cpp
+    src/models/minimax_h3/media.cpp
+    src/models/minimax_h3/prompt_encoder.cpp
+    src/models/minimax_h3/runtime.cpp
+    src/models/minimax_h3/sampling.cpp
+    src/models/minimax_h3/sha256.cpp
+    src/models/minimax_h3/tokenizer.cpp
+    src/models/minimax_h3/video_vae.cpp
+  )
+  target_compile_definitions(gufo_core PUBLIC GUFO_ENABLE_MEDIA=1)
+endif()
 target_include_directories(gufo_core PUBLIC ${CMAKE_SOURCE_DIR})
 target_compile_definitions(gufo_core PRIVATE
   GUFO_FFMPEG_EXECUTABLE="${GUFO_FFMPEG_EXECUTABLE}"
   GUFO_FFPROBE_EXECUTABLE="${GUFO_FFPROBE_EXECUTABLE}")
 target_link_libraries(gufo_core PUBLIC ICU::uc ICU::i18n Threads::Threads
-  PNG::PNG JPEG::JPEG PkgConfig::WEBP CURL::libcurl OpenSSL::Crypto)
+  PNG::PNG JPEG::JPEG ${GUFO_WEBP_TARGET} CURL::libcurl OpenSSL::Crypto)
+if (WIN32)
+  target_link_libraries(gufo_core PUBLIC ws2_32 iphlpapi psapi advapi32 bcrypt)
+endif()
 
 add_subdirectory(src/models/qwen)
 add_subdirectory(src/models/lfm3)
 add_subdirectory(src/models/d1)
-add_subdirectory(src/models/qwen_image_21)
-
-target_link_libraries(gufo_qwen3_tts PUBLIC gufo_core)
+if (GUFO_ENABLE_MEDIA)
+  add_subdirectory(src/models/qwen_image_21)
+  target_link_libraries(gufo_qwen3_tts PUBLIC gufo_core)
+endif()
 if (ENGINE_ENABLE_HIP)
   target_link_libraries(gufo_deepseek_v4_flash PUBLIC gufo_core)
 endif()
@@ -215,18 +348,22 @@ if (OpenMP_CXX_FOUND)
 endif()
 
 if (ENGINE_ENABLE_HIP)
-  set_property(SOURCE src/models/minimax_h3/dit.hip
-    APPEND PROPERTY COMPILE_OPTIONS -O2)
+  if (GUFO_ENABLE_MEDIA)
+    set_property(SOURCE src/models/minimax_h3/dit.hip
+      APPEND PROPERTY COMPILE_OPTIONS ${GUFO_CLANG_OPTION}-O2)
+    target_sources(gufo_core PRIVATE
+      src/models/minimax_h3/audio_vae.hip
+      src/models/minimax_h3/denoiser.hip
+      src/models/minimax_h3/dit.hip
+      src/models/minimax_h3/dense.hip
+      src/models/minimax_h3/runtime_hip.cpp
+      src/models/minimax_h3/prompt_encoder.hip
+      src/models/minimax_h3/sampling.hip
+      src/models/minimax_h3/video_vae.hip
+      src/models/minimax_h3/attention.hip
+    )
+  endif()
   target_sources(gufo_core PRIVATE
-    src/models/minimax_h3/audio_vae.hip
-    src/models/minimax_h3/denoiser.hip
-    src/models/minimax_h3/dit.hip
-    src/models/minimax_h3/dense.hip
-    src/models/minimax_h3/runtime_hip.cpp
-    src/models/minimax_h3/prompt_encoder.hip
-    src/models/minimax_h3/sampling.hip
-    src/models/minimax_h3/video_vae.hip
-    src/models/minimax_h3/attention.hip
     src/core/hip/weight_upload.cpp
     src/core/speculative/speculative_verifier.cpp
   )
@@ -263,89 +400,92 @@ if (ENGINE_ENABLE_HIP)
 endif()
 
 add_library(gufo_http STATIC
-  src/cli/serve/image_api.cpp
-  src/cli/serve/audio_asr_api.cpp
-  src/cli/serve/asr_service.cpp
-  src/cli/serve/audio_tts_api.cpp
-  src/cli/serve/tts_service.cpp
-  src/cli/serve/video_api.cpp
-  src/cli/serve/video_jobs.cpp
   src/cli/serve/http_server.cpp
   src/cli/serve/websocket.cpp
-  src/cli/serve/asr_websocket.cpp
-  src/cli/serve/tts_websocket.cpp
   src/cli/serve/openai_chat.cpp
   # The DeepSeek tool-call scanner lives with its model; its renderer stays in
   # the engine library, so no translation unit is linked twice.
   src/models/deepseek_v4_flash/tool_calls.cpp
 )
-target_link_libraries(gufo_http PUBLIC gufo_logging gufo_core gufo_qwen3_tts
-  gufo_qwen3_asr gufo_qwen_image_21 gufo_qwen38_flash_next)
+if (GUFO_ENABLE_MEDIA)
+  target_sources(gufo_http PRIVATE
+    src/cli/serve/image_api.cpp
+    src/cli/serve/audio_asr_api.cpp
+    src/cli/serve/asr_service.cpp
+    src/cli/serve/audio_tts_api.cpp
+    src/cli/serve/tts_service.cpp
+    src/cli/serve/video_api.cpp
+    src/cli/serve/video_jobs.cpp
+    src/cli/serve/asr_websocket.cpp
+    src/cli/serve/tts_websocket.cpp
+  )
+  target_link_libraries(gufo_http PUBLIC gufo_qwen3_tts gufo_qwen3_asr gufo_qwen_image_21)
+endif()
+target_link_libraries(gufo_http PUBLIC gufo_logging gufo_core gufo_qwen38_flash_next)
 
-option(GUFO_BUILD_NPU_ENGINE "Build gufo-npu, the GPU-free NPU engine" OFF)
 if (GUFO_BUILD_NPU_ENGINE)
-  find_package(OpenMP REQUIRED COMPONENTS CXX)
-  set(GUFO_XRT_INCLUDE_DIR "" CACHE PATH "Directory holding xrt/xrt_bo.h")
-  set(GUFO_XRT_LIB_DIR "/opt/xilinx/xrt/lib" CACHE PATH "XRT runtime libraries")
+  find_package(OpenMP)
+  set(_GUFO_NPU_OPT ${GUFO_CLANG_OPTION}-O3 ${GUFO_CLANG_OPTION}-march=native
+      ${GUFO_CLANG_OPTION}-ffast-math ${GUFO_CLANG_OPTION}-fno-finite-math-only)
+  set(_GUFO_NPU_OMP "")
+  if (OpenMP_CXX_FOUND)
+    set(_GUFO_NPU_OMP OpenMP::OpenMP_CXX)
+  endif()
   add_executable(gufo-npu
     src/models/lfm3/npu/engine.cpp
     src/npu/runtime/runtime.cpp
     src/npu/model_spec.cpp
     tools/npu/decode_int5/gufo_npu_main.cpp)
   target_include_directories(gufo-npu PRIVATE ${PROJECT_SOURCE_DIR} ${GUFO_XRT_INCLUDE_DIR})
-  target_compile_options(gufo-npu PRIVATE -O3 -march=native -ffast-math -fno-finite-math-only)
-  target_link_libraries(gufo-npu PRIVATE gufo_lfm3 OpenMP::OpenMP_CXX
-    ${GUFO_XRT_LIB_DIR}/libxrt_coreutil.so.2 ${GUFO_XRT_LIB_DIR}/libxrt_core.so.2)
+  target_compile_options(gufo-npu PRIVATE ${_GUFO_NPU_OPT})
+  target_link_libraries(gufo-npu PRIVATE gufo_lfm3 ${_GUFO_NPU_OMP} ${GUFO_XRT_LIBS})
+  gufo_stage_runtime_dlls(gufo-npu)
   add_executable(gufo-gen
     src/models/lfm3/npu/engine.cpp
     src/npu/runtime/runtime.cpp
     src/npu/model_spec.cpp
     tools/npu/gen/gufo_gen.cpp)
   target_include_directories(gufo-gen PRIVATE ${PROJECT_SOURCE_DIR} ${GUFO_XRT_INCLUDE_DIR})
-  target_compile_options(gufo-gen PRIVATE -O3 -march=native -ffast-math -fno-finite-math-only)
-  target_link_libraries(gufo-gen PRIVATE gufo_lfm3 gufo_lfm3_reference gufo_d1_prompt OpenMP::OpenMP_CXX
-    ${GUFO_XRT_LIB_DIR}/libxrt_coreutil.so.2 ${GUFO_XRT_LIB_DIR}/libxrt_core.so.2)
-  add_executable(sbtest-prefill
-    src/npu/runtime/runtime.cpp
-    tools/npu/decode_int5/sbtest_prefill.cpp)
-  target_include_directories(sbtest-prefill PRIVATE ${PROJECT_SOURCE_DIR} ${GUFO_XRT_INCLUDE_DIR})
-  target_compile_options(sbtest-prefill PRIVATE -O3 -march=native -ffast-math -fno-finite-math-only)
-  target_link_libraries(sbtest-prefill PRIVATE OpenMP::OpenMP_CXX
-    ${GUFO_XRT_LIB_DIR}/libxrt_coreutil.so.2 ${GUFO_XRT_LIB_DIR}/libxrt_core.so.2)
-  add_executable(sbtest-gemm64
-    src/npu/runtime/runtime.cpp
-    tools/npu/decode_int5/sbtest_gemm64.cpp)
-  add_executable(sbtest-ffn64
-    src/npu/runtime/runtime.cpp
-    tools/npu/decode_int5/sbtest_ffn64.cpp)
-  add_executable(sbtest-ffn64b
-    src/npu/runtime/runtime.cpp
-    tools/npu/decode_int5/sbtest_ffn64b.cpp)
-  target_include_directories(sbtest-gemm64 PRIVATE ${PROJECT_SOURCE_DIR} ${GUFO_XRT_INCLUDE_DIR})
-  target_compile_options(sbtest-gemm64 PRIVATE -O3 -march=native -ffast-math -fno-finite-math-only)
-  target_link_libraries(sbtest-gemm64 PRIVATE OpenMP::OpenMP_CXX
-    ${GUFO_XRT_LIB_DIR}/libxrt_coreutil.so.2 ${GUFO_XRT_LIB_DIR}/libxrt_core.so.2)
-  target_include_directories(sbtest-ffn64 PRIVATE ${PROJECT_SOURCE_DIR} ${GUFO_XRT_INCLUDE_DIR})
-  target_include_directories(sbtest-ffn64b PRIVATE ${PROJECT_SOURCE_DIR} ${GUFO_XRT_INCLUDE_DIR})
-  target_compile_options(sbtest-ffn64 PRIVATE -O3 -march=native -ffast-math -fno-finite-math-only)
-  target_compile_options(sbtest-ffn64b PRIVATE -O3 -march=native -ffast-math -fno-finite-math-only)
-  target_link_libraries(sbtest-ffn64 PRIVATE OpenMP::OpenMP_CXX
-    ${GUFO_XRT_LIB_DIR}/libxrt_coreutil.so.2 ${GUFO_XRT_LIB_DIR}/libxrt_core.so.2)
-  target_link_libraries(sbtest-ffn64b PRIVATE OpenMP::OpenMP_CXX
-    ${GUFO_XRT_LIB_DIR}/libxrt_coreutil.so.2 ${GUFO_XRT_LIB_DIR}/libxrt_core.so.2)
-  add_executable(rmsnorm-ref-test
-    tools/npu/decode_int5/rmsnorm_ref_test.cpp)
-  target_include_directories(rmsnorm-ref-test PRIVATE ${PROJECT_SOURCE_DIR})
-  target_compile_options(rmsnorm-ref-test PRIVATE -O3 -march=native -ffast-math -fno-finite-math-only)
-  target_link_libraries(rmsnorm-ref-test PRIVATE OpenMP::OpenMP_CXX)
+  target_compile_options(gufo-gen PRIVATE ${_GUFO_NPU_OPT})
+  target_link_libraries(gufo-gen PRIVATE gufo_lfm3 gufo_lfm3_reference gufo_d1_prompt ${_GUFO_NPU_OMP} ${GUFO_XRT_LIBS})
+  gufo_stage_runtime_dlls(gufo-gen)
+  if (NOT WIN32)
+    add_executable(sbtest-prefill
+      src/npu/runtime/runtime.cpp
+      tools/npu/decode_int5/sbtest_prefill.cpp)
+    target_include_directories(sbtest-prefill PRIVATE ${PROJECT_SOURCE_DIR} ${GUFO_XRT_INCLUDE_DIR})
+    target_compile_options(sbtest-prefill PRIVATE ${_GUFO_NPU_OPT})
+    target_link_libraries(sbtest-prefill PRIVATE ${_GUFO_NPU_OMP} ${GUFO_XRT_LIBS})
+    add_executable(sbtest-gemm64
+      src/npu/runtime/runtime.cpp
+      tools/npu/decode_int5/sbtest_gemm64.cpp)
+    add_executable(sbtest-ffn64
+      src/npu/runtime/runtime.cpp
+      tools/npu/decode_int5/sbtest_ffn64.cpp)
+    add_executable(sbtest-ffn64b
+      src/npu/runtime/runtime.cpp
+      tools/npu/decode_int5/sbtest_ffn64b.cpp)
+    target_include_directories(sbtest-gemm64 PRIVATE ${PROJECT_SOURCE_DIR} ${GUFO_XRT_INCLUDE_DIR})
+    target_compile_options(sbtest-gemm64 PRIVATE ${_GUFO_NPU_OPT})
+    target_link_libraries(sbtest-gemm64 PRIVATE ${_GUFO_NPU_OMP} ${GUFO_XRT_LIBS})
+    target_include_directories(sbtest-ffn64 PRIVATE ${PROJECT_SOURCE_DIR} ${GUFO_XRT_INCLUDE_DIR})
+    target_include_directories(sbtest-ffn64b PRIVATE ${PROJECT_SOURCE_DIR} ${GUFO_XRT_INCLUDE_DIR})
+    target_compile_options(sbtest-ffn64 PRIVATE ${_GUFO_NPU_OPT})
+    target_compile_options(sbtest-ffn64b PRIVATE ${_GUFO_NPU_OPT})
+    target_link_libraries(sbtest-ffn64 PRIVATE ${_GUFO_NPU_OMP} ${GUFO_XRT_LIBS})
+    target_link_libraries(sbtest-ffn64b PRIVATE ${_GUFO_NPU_OMP} ${GUFO_XRT_LIBS})
+    add_executable(rmsnorm-ref-test
+      tools/npu/decode_int5/rmsnorm_ref_test.cpp)
+    target_include_directories(rmsnorm-ref-test PRIVATE ${PROJECT_SOURCE_DIR})
+    target_compile_options(rmsnorm-ref-test PRIVATE ${_GUFO_NPU_OPT})
+    target_link_libraries(rmsnorm-ref-test PRIVATE ${_GUFO_NPU_OMP})
+  endif()
 endif()
 
 add_executable(gufo
   src/cli/main.cpp
   src/cli/banner.cpp
   src/cli/eval/eval.cpp
-  src/cli/transcribe/transcribe.cpp
-  src/cli/video/video.cpp
   src/cli/serve/serve.cpp
   src/cli/serve/continuation_cache.cpp
   src/cli/serve/continuation_disk_store.cpp
@@ -354,6 +494,12 @@ add_executable(gufo
   src/cli/serve/inference_backend.cpp
   src/eval/http_client.cpp
 )
+if (GUFO_ENABLE_MEDIA)
+  target_sources(gufo PRIVATE
+    src/cli/transcribe/transcribe.cpp
+    src/cli/video/video.cpp
+  )
+endif()
 target_link_libraries(gufo PRIVATE gufo_diagnostics gufo_core gufo_llm_cli gufo_http CURL::libcurl)
 target_compile_definitions(gufo PRIVATE
   GUFO_RELEASE_VERSION="${GUFO_RELEASE_VERSION}"
@@ -367,12 +513,17 @@ if (ENGINE_ENABLE_HIP)
   target_link_libraries(gufo PRIVATE gufo_deepseek_v4_flash
     gufo_glm53_flash_engine gufo_raon1_engine gufo_ling32 gufo_ling32_gpu)
 endif()
-target_link_libraries(gufo PRIVATE gufo_qwen3_tts gufo_qwen3_asr)
+if (GUFO_ENABLE_MEDIA)
+  target_link_libraries(gufo PRIVATE gufo_qwen3_tts gufo_qwen3_asr)
+endif()
+gufo_stage_runtime_dlls(gufo)
 
-add_custom_target(gufo-server ALL
-  COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE_NAME:gufo> ${CMAKE_CURRENT_BINARY_DIR}/gufo-server
-  DEPENDS gufo
-)
+if (NOT WIN32)
+  add_custom_target(gufo-server ALL
+    COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE_NAME:gufo> ${CMAKE_CURRENT_BINARY_DIR}/gufo-server
+    DEPENDS gufo
+  )
+endif()
 if (BUILD_TESTING OR GUFO_BUILD_TOOLS)
   add_library(gufo_kernel_bench_support STATIC
     src/cli/bench/kernel_bench.cpp)

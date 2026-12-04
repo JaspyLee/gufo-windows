@@ -17,6 +17,28 @@
       }
     },
     {
+      "name": "windows-npu-release",
+      "displayName": "Windows gfx1151 + XDNA2 NPU Release",
+      "description": "Windows Strix Halo LLM + XDNA2 NPU + MTP/DFlash2 build (TheRock HIP + XRT 2.21 + vcpkg)",
+      "inherits": "base",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "toolchainFile": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+      "cacheVariables": {
+        "VCPKG_TARGET_TRIPLET": "x64-windows",
+        "VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "${sourceDir}/cmake/toolchains/windows-therock.cmake",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "BUILD_TESTING": "OFF",
+        "ENGINE_ENABLE_HIP": "ON",
+        "GUFO_ENABLE_NPU": "ON",
+        "GUFO_BUILD_NPU_ENGINE": "ON",
+        "GUFO_ENABLE_MEDIA": "OFF"
+      }
+    },
+    {
       "name": "release",
       "displayName": "Release",
       "description": "Production gfx1151 build; same optimization as the Nix package",
@@ -64,6 +86,11 @@
     }
   ],
   "buildPresets": [
+    {
+      "name": "windows-npu-release",
+      "displayName": "Windows gfx1151 + XDNA2 NPU Release",
+      "configurePreset": "windows-npu-release"
+    },
     {
       "name": "release",
       "displayName": "Release",

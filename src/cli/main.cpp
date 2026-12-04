@@ -1,5 +1,10 @@
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <windows.h>
+#else
 #include <limits.h>
 #include <unistd.h>
+#endif
 
 #include <array>
 #include <cstdlib>
@@ -14,8 +19,10 @@
 #include "src/cli/judge/judge.hpp"
 #include "src/cli/prompt/prompt.hpp"
 #include "src/cli/serve/serve.hpp"
+#if defined(GUFO_ENABLE_MEDIA)
 #include "src/cli/transcribe/transcribe.hpp"
 #include "src/cli/video/video.hpp"
+#endif
 #if defined(ENGINE_ENABLE_HIP)
 #include "src/models/qwen38_flash_next/kernels/rocm/npu_gemm.hpp"
 #endif
@@ -113,12 +120,14 @@ int run(std::span<const char* const> args) {
     if (sub == "eval") {
       return gufo::cli::RunEval(help_flag);
     }
+#if defined(GUFO_ENABLE_MEDIA)
     if (sub == "video") {
       return gufo::cli::RunVideo(help_flag);
     }
     if (sub == "transcribe") {
       return gufo::cli::RunTranscribe(help_flag);
     }
+#endif
     if (sub == "chat") {
       return gufo::cli::RunChat(help_flag);
     }
@@ -159,6 +168,7 @@ int run(std::span<const char* const> args) {
     return gufo::cli::RunJudge(options.subspan(1));
   }
 
+#if defined(GUFO_ENABLE_MEDIA)
   if (first_arg == "video") {
     return gufo::cli::RunVideo(options.subspan(1));
   }
@@ -166,6 +176,7 @@ int run(std::span<const char* const> args) {
   if (first_arg == "transcribe") {
     return gufo::cli::RunTranscribe(options.subspan(1));
   }
+#endif
 
   if (first_arg == "chat") {
     return gufo::cli::RunChat(options.subspan(1));
@@ -177,7 +188,8 @@ int run(std::span<const char* const> args) {
 
   // If invoked as legacy binary name or flag passed directly, route to serve
   if (program_name.ends_with("gufo-server") ||
-      program_name.ends_with("/gufo-server")) {
+      program_name.ends_with("/gufo-server") ||
+      program_name.ends_with("\\gufo-server.exe")) {
     return gufo::cli::RunServe(options);
   }
 
@@ -189,6 +201,10 @@ int run(std::span<const char* const> args) {
 }  // namespace
 
 int main(int argc, char* argv[]) {
+#if defined(_WIN32)
+  WSADATA wsa_data{};
+  (void)WSAStartup(MAKEWORD(2, 2), &wsa_data);
+#else
   // Copies on the SDMA engine are not ordered against the compute queue on
   // gfx1151: two interleaved sessions fault within about twenty prefills. Blit
   // kernels keep every copy in queue order. The HIP runtime has already read
@@ -201,10 +217,15 @@ int main(int argc, char* argv[]) {
       execv(self.data(), argv);
     }
   }
+#endif
 #if defined(ENGINE_ENABLE_HIP)
   gufo::models::qwen38_flash_next::rocm::RegisterQwenNpuFfn();
   gufo::models::qwen38_flash_next::rocm::RegisterQwenMoePrefill();
 #endif
   const std::span<const char* const> args(argv, static_cast<std::size_t>(argc));
-  return run(args);
+  const int code = run(args);
+#if defined(_WIN32)
+  WSACleanup();
+#endif
+  return code;
 }

@@ -8,8 +8,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(_WIN32)
+#include "src/core/platform/win32_compat.hpp"
+#else
 #include <sys/resource.h>
 #include <unistd.h>
+#endif
 #include <fstream>
 #include <string>
 #include <vector>
@@ -21,9 +25,21 @@
 using gufo::models::lfm3::npu::Engine;
 
 static double CpuSeconds() {
+#if defined(_WIN32)
+  FILETIME create_t{}, exit_t{}, kernel_t{}, user_t{};
+  if (GetProcessTimes(GetCurrentProcess(), &create_t, &exit_t, &kernel_t, &user_t)) {
+    const auto to_sec = [](const FILETIME& ft) -> double {
+      const std::uint64_t t = (static_cast<std::uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+      return static_cast<double>(t) * 1e-7;
+    };
+    return to_sec(kernel_t) + to_sec(user_t);
+  }
+  return 0.0;
+#else
   rusage u;
   getrusage(RUSAGE_SELF, &u);
   return u.ru_utime.tv_sec + u.ru_stime.tv_sec + 1e-6 * (u.ru_utime.tv_usec + u.ru_stime.tv_usec);
+#endif
 }
 
 static std::vector<std::uint8_t> Slurp(const std::string& p) {
@@ -36,6 +52,7 @@ static std::vector<std::uint8_t> Slurp(const std::string& p) {
 
 int main(int argc, char** argv) {
   std::string cmd = argc > 1 ? argv[1] : "";
+#if !defined(_WIN32)
   // Prefill waits long on the NPU, so its host threads sleep; decode runs many tiny parallel regions per token and
   // needs the default short spin (passive waits cost about 6 ms per token).
   if (cmd == "capture" && !std::getenv("OMP_WAIT_POLICY") && !std::getenv("GUFO_OMP_ACTIVE")) {
@@ -47,6 +64,7 @@ int main(int argc, char** argv) {
     setenv("GOMP_SPINCOUNT", "1000", 1);
     execv("/proc/self/exe", argv);
   }
+#endif
   gufo::models::lfm3::npu::Options opt;
   std::string in, out;
   std::size_t maxtok = 512, maxnew = 128;

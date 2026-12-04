@@ -1,6 +1,8 @@
 #include "src/models/raon1/kernels/rocm/executor.hpp"
 
+#if !defined(_WIN32)
 #include <sys/mman.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -49,7 +51,9 @@ void ReleaseMapped(const void* data, std::size_t bytes) {
   const auto begin = reinterpret_cast<std::uintptr_t>(data) & ~kPageMask;
   const auto end =
       (reinterpret_cast<std::uintptr_t>(data) + bytes + kPageMask) & ~kPageMask;
+#if !defined(_WIN32)
   ::madvise(reinterpret_cast<void*>(begin), end - begin, MADV_DONTNEED);
+#endif
 }
 
 std::string P(std::uint32_t layer, const char* name) {

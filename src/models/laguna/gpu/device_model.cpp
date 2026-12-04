@@ -1,7 +1,9 @@
 #include "src/models/laguna/gpu/device_model.hpp"
 
 #include <hip/hip_runtime.h>
+#if !defined(_WIN32)
 #include <sys/mman.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -35,7 +37,9 @@ void DropPages(const void* data, std::size_t bytes) {
   const auto end =
       (reinterpret_cast<std::uintptr_t>(data) + bytes) & ~(kPage - 1);
   if (end > begin) {
+#if !defined(_WIN32)
     (void)madvise(reinterpret_cast<void*>(begin), end - begin, MADV_DONTNEED);
+#endif
   }
 }
 

@@ -1,11 +1,15 @@
 #include "src/models/lfm3/npu/engine.hpp"
 
-#include <fcntl.h>
 #include <immintrin.h>
 #include <omp.h>
+#if defined(_WIN32)
+#include "src/core/platform/win32_compat.hpp"
+#else
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -51,9 +55,23 @@ struct Safetensors {
   std::size_t data0{0};
   ~Safetensors() {
     if (map)
+#if defined(_WIN32)
+      gufo::win32_compat::munmap_view(map, size);
+#else
       munmap(map, size);
+#endif
   }
   bool Open(const std::string& path) {
+#if defined(_WIN32)
+    const int fd = gufo::win32_compat::open_bin(path.c_str(), O_RDONLY);
+    if (fd < 0)
+      return false;
+    struct _stat64 st{};
+    ::_fstat64(fd, &st);
+    size = static_cast<std::size_t>(st.st_size);
+    map = gufo::win32_compat::mmap_ro(size, PROT_READ, MAP_PRIVATE, fd, 0);
+    gufo::win32_compat::close_fd(fd);
+#else
     const int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0)
       return false;
@@ -62,6 +80,7 @@ struct Safetensors {
     size = static_cast<std::size_t>(st.st_size);
     map = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
+#endif
     if (map == MAP_FAILED) {
       map = nullptr;
       return false;
@@ -1387,9 +1406,10 @@ bool Engine::Step(std::span<const std::uint32_t> tokens,
                 }
               }
               for (std::uint32_t h = 0; h < heads + kvh; ++h) {
-                float* base = h < heads
-                                  ? &q[std::size_t{t} * qd + h * hd]
-                                  : &k[std::size_t{t} * kvd + (h - heads) * hd];
+                float* base =
+                    h < heads
+                        ? &q[static_cast<std::size_t>(t) * qd + h * hd]
+                        : &k[static_cast<std::size_t>(t) * kvd + (h - heads) * hd];
                 const float* nw = h < heads ? qn : kn;
                 float sum = 0;
                 for (std::uint32_t i = 0; i < hd; ++i)
@@ -1410,9 +1430,9 @@ bool Engine::Step(std::span<const std::uint32_t> tokens,
               // WP0: store KV as bf16 (halves memory traffic).
               for (std::uint32_t i = 0; i < kvd; ++i) {
                 s.k_cache[l][std::size_t{slot} * kvd + i] =
-                    Bf16Bits(k[std::size_t{t} * kvd + i]);
+                    Bf16Bits(k[static_cast<std::size_t>(t) * kvd + i]);
                 s.v_cache[l][std::size_t{slot} * kvd + i] =
-                    Bf16Bits(v[std::size_t{t} * kvd + i]);
+                    Bf16Bits(v[static_cast<std::size_t>(t) * kvd + i]);
               }
             }
           g_t_prep += Ms(tp0);

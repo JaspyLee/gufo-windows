@@ -18,6 +18,10 @@
 #include "src/core/hip/weight_upload.hpp"
 #include "src/core/platform/pages.hpp"
 #include "src/core/platform/prefault.hpp"
+#if defined(_WIN32)
+#include "src/core/platform/win32_compat.hpp"
+#define setenv gufo::win32_compat::setenv_compat
+#endif
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/iu4_weights.hpp"

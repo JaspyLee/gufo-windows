@@ -3,10 +3,14 @@
 #ifndef GUFO_NPU_RUNTIME_WEIGHT_CACHE_HPP_
 #define GUFO_NPU_RUNTIME_WEIGHT_CACHE_HPP_
 
+#if defined(_WIN32)
+#include "src/core/platform/win32_compat.hpp"
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -41,6 +45,10 @@ public:
       root = d;
     else if (const char* h = std::getenv("HOME"))
       root = std::string(h) + "/.cache/gufo/npu-weights";
+#if defined(_WIN32)
+    else if (const char* la = std::getenv("LOCALAPPDATA"))
+      root = std::string(la) + "\\gufo\\npu-weights";
+#endif
     if (root.empty())
       return;
     std::uint64_t h = 1469598103934665603ULL;
@@ -60,7 +68,12 @@ public:
     if (ec)
       return;
     dir_ = root + "/" + key;
+#if defined(_WIN32)
+    std::filesystem::last_write_time(
+        dir_, std::filesystem::file_time_type::clock::now(), ec);
+#else
     ::utimensat(AT_FDCWD, dir_.c_str(), nullptr, 0);
+#endif
     Evict(root, key);
   }
   /// Least-recently-opened model directories are removed until the cache fits
@@ -125,6 +138,18 @@ public:
   const std::uint8_t* Map(const std::string& tag, std::size_t bytes) const {
     if (dir_.empty())
       return nullptr;
+#if defined(_WIN32)
+    const int fd =
+        gufo::win32_compat::open_bin((dir_ + "/" + tag + ".bin").c_str(), O_RDONLY);
+    if (fd < 0)
+      return nullptr;
+    struct _stat64 st{};
+    void* p = MAP_FAILED;
+    if (::_fstat64(fd, &st) == 0 && static_cast<std::size_t>(st.st_size) == bytes)
+      p = gufo::win32_compat::mmap_ro(bytes, PROT_READ, MAP_SHARED, fd, 0);
+    gufo::win32_compat::close_fd(fd);
+    return p == MAP_FAILED ? nullptr : static_cast<const std::uint8_t*>(p);
+#else
     const int fd = ::open((dir_ + "/" + tag + ".bin").c_str(), O_RDONLY);
     if (fd < 0)
       return nullptr;
@@ -134,10 +159,15 @@ public:
       p = ::mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);
     ::close(fd);
     return p == MAP_FAILED ? nullptr : static_cast<const std::uint8_t*>(p);
+#endif
   }
   static void Unmap(const std::uint8_t* p, std::size_t bytes) {
     if (p)
+#if defined(_WIN32)
+      gufo::win32_compat::munmap_view(const_cast<std::uint8_t*>(p), bytes);
+#else
       ::munmap(const_cast<std::uint8_t*>(p), bytes);
+#endif
   }
 
   /// Atomic write (temp file, then rename) so a killed run never leaves a
@@ -147,7 +177,11 @@ public:
     if (dir_.empty())
       return;
     const std::string path = dir_ + "/" + tag + ".bin",
+#if defined(_WIN32)
+                      tmp = path + ".tmp" + std::to_string(::_getpid());
+#else
                       tmp = path + ".tmp" + std::to_string(::getpid());
+#endif
     {
       std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
       f.write(reinterpret_cast<const char*>(src),

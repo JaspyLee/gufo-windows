@@ -1,7 +1,11 @@
 #include "src/cli/serve/trace.hpp"
 
+#if defined(_WIN32)
+#include "src/core/platform/win32_compat.hpp"
+#else
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 
 #include <array>
 #include <atomic>
@@ -59,7 +63,11 @@ std::string CurrentTimestamp() {
                           .count() %
                       1000;
   std::tm calendar{};
+#if defined(_WIN32)
+  ::localtime_s(&calendar, &seconds);
+#else
   ::localtime_r(&seconds, &calendar);
+#endif
   std::array<char, 40> buffer{};
   const auto written = std::strftime(buffer.data(), buffer.size(),
                                      "%Y-%m-%d %H:%M:%S", &calendar);
@@ -72,14 +80,23 @@ std::string CurrentTimestamp() {
 }  // namespace
 
 std::optional<std::string> Trace::Open(const std::string& path) {
+#if defined(_WIN32)
+  const int fd = gufo::win32_compat::open_bin(
+      path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+#else
   const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC,
                         S_IRUSR | S_IWUSR);
+#endif
   if (fd < 0) {
     return std::string(std::strerror(errno));
   }
   const std::lock_guard lock(TraceMutex());
   if (TraceFd() >= 0) {
+#if defined(_WIN32)
+    gufo::win32_compat::close_fd(TraceFd());
+#else
     ::close(TraceFd());
+#endif
   }
   TraceFd() = fd;
   TraceEnabled().store(true, std::memory_order_release);
@@ -90,7 +107,11 @@ void Trace::Close() {
   const std::lock_guard lock(TraceMutex());
   TraceEnabled().store(false, std::memory_order_release);
   if (TraceFd() >= 0) {
+#if defined(_WIN32)
+    gufo::win32_compat::close_fd(TraceFd());
+#else
     ::close(TraceFd());
+#endif
     TraceFd() = -1;
   }
 }
@@ -131,10 +152,19 @@ void Trace::Write(const json::Value& record) {
   }
   // Every writer holds the lock, so the record starts at the current end. A
   // pipe or terminal cannot seek, and a torn record there cannot be undone.
+#if defined(_WIN32)
+  const std::int64_t start = ::_lseeki64(fd, 0, SEEK_END);
+#else
   const off_t start = ::lseek(fd, 0, SEEK_END);
+#endif
   std::string_view pending = text;
   while (!pending.empty()) {
+#if defined(_WIN32)
+    const ssize_t written =
+        gufo::win32_compat::write_fd(fd, pending.data(), pending.size());
+#else
     const ssize_t written = ::write(fd, pending.data(), pending.size());
+#endif
     if (written < 0 && errno == EINTR) {
       continue;
     }
@@ -145,11 +175,19 @@ void Trace::Write(const json::Value& record) {
       // is cut back to the record's start. A sink that cannot be cut back
       // would corrupt every later record, and is closed instead.
       if (pending.size() == text.size() ||
+#if defined(_WIN32)
+          (start >= 0 && gufo::win32_compat::ftruncate_fd(fd, start) == 0)) {
+#else
           (start >= 0 && ::ftruncate(fd, start) == 0)) {
+#endif
         ReportWriteFailure(reason);
         return;
       }
+#if defined(_WIN32)
+      gufo::win32_compat::close_fd(fd);
+#else
       ::close(fd);
+#endif
       TraceFd() = -1;
       TraceEnabled().store(false, std::memory_order_release);
       Logger::Warn("trace", "event=trace_disabled reason=" + reason);

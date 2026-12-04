@@ -1,9 +1,13 @@
 #include "src/core/hip/weight_upload.hpp"
 
-#include <fcntl.h>
 #include <hip/hip_runtime.h>
+#if defined(_WIN32)
+#include "src/core/platform/win32_compat.hpp"
+#else
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -37,19 +41,31 @@ bool UseBufferedReads(std::uint64_t file_size) {
   if (const char* e = std::getenv("GUFO_UPLOAD_BUFFERED");
       e != nullptr && e[0] == '1')
     return true;
+#if defined(_WIN32)
+  MEMORYSTATUSEX ms{};
+  ms.dwLength = sizeof(ms);
+  return GlobalMemoryStatusEx(&ms) && file_size <= ms.ullTotalPhys / 3;
+#else
   const long pages = ::sysconf(_SC_PHYS_PAGES);
   const long page_size = ::sysconf(_SC_PAGESIZE);
   return pages > 0 && page_size > 0 &&
          file_size <= static_cast<std::uint64_t>(pages) *
                           static_cast<std::uint64_t>(page_size) / 3;
+#endif
 }
 
 bool ReadFully(int fd, void* buffer, std::uint64_t offset, std::size_t length,
                std::size_t required) {
   std::size_t got = 0;
   while (got < required) {
+#if defined(_WIN32)
+    const auto n = gufo::win32_compat::pread_fd(
+        fd, static_cast<char*>(buffer) + got, length - got,
+        static_cast<std::int64_t>(offset + got));
+#else
     const auto n = ::pread(fd, static_cast<char*>(buffer) + got, length - got,
                            static_cast<off_t>(offset + got));
+#endif
     if (n < 0 && errno == EINTR) {
       continue;
     }
@@ -113,10 +129,18 @@ struct WeightUpload::State {
     }
     for (const auto& shard : shards) {
       if (shard.fd >= 0) {
+#if defined(_WIN32)
+        gufo::win32_compat::close_fd(shard.fd);
+#else
         ::close(shard.fd);
+#endif
       }
       if (shard.direct_fd >= 0) {
+#if defined(_WIN32)
+        gufo::win32_compat::close_fd(shard.direct_fd);
+#else
         ::close(shard.direct_fd);
+#endif
       }
     }
   }
@@ -161,10 +185,12 @@ struct WeightUpload::State {
         return "shard read failed: " + std::string(std::strerror(errno));
       }
       payload = slot.buffer;
+#if !defined(_WIN32)
       if (!shard.keep_cache)
         (void)::posix_fadvise(shard.fd, static_cast<off_t>(task.offset),
                               static_cast<off_t>(task.size),
                               POSIX_FADV_DONTNEED);
+#endif
     }
     auto status = hipMemcpyAsync(task.destination, payload, task.size,
                                  hipMemcpyHostToDevice, slot.stream);
@@ -212,6 +238,18 @@ std::unique_ptr<WeightUpload> WeightUpload::Create(
   auto& s = *uploader->state_;
   for (const auto& region : regions) {
     auto& shard = s.shards.emplace_back();
+#if defined(_WIN32)
+    shard.fd = ::_dup(region.file_descriptor);
+    struct _stat64 info{};
+    if (shard.fd < 0 || ::_fstat64(shard.fd, &info) != 0 || info.st_size <= 0 ||
+        static_cast<std::uint64_t>(info.st_size) != region.size) {
+      s.Fail("cannot read the mapped GGUF shard");
+      s.Status(error);
+      return nullptr;
+    }
+    shard.size = static_cast<std::uint64_t>(info.st_size);
+    shard.keep_cache = true;
+#else
     shard.fd = ::fcntl(region.file_descriptor, F_DUPFD_CLOEXEC, 0);
     struct stat info{};
     if (shard.fd < 0 || ::fstat(shard.fd, &info) != 0 || info.st_size <= 0 ||
@@ -228,6 +266,7 @@ std::unique_ptr<WeightUpload> WeightUpload::Create(
       const auto path = "/proc/self/fd/" + std::to_string(shard.fd);
       shard.direct_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
     }
+#endif
   }
   for (auto& slot : s.slots) {
     if (hipHostMalloc(&slot.buffer, kChunkBytes + kAlignment) != hipSuccess ||

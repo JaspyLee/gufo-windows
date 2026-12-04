@@ -1,10 +1,14 @@
 #include "src/cli/serve/continuation_disk_store.hpp"
 
+#if defined(_WIN32)
+#include "src/core/platform/win32_compat.hpp"
+#else
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -38,6 +42,78 @@
 
 namespace gufo::server {
 namespace {
+
+#if defined(_WIN32)
+using StatBuf = gufo::win32_compat::StatInfo;
+inline int fs_close(int fd) noexcept { return gufo::win32_compat::close_fd(fd); }
+inline int fs_flock(int fd, int op) noexcept {
+  return gufo::win32_compat::flock_compat(fd, op);
+}
+inline ssize_t fs_read(int fd, void* buf, std::size_t n) noexcept {
+  return gufo::win32_compat::read_fd(fd, buf, n);
+}
+inline ssize_t fs_write(int fd, const void* buf, std::size_t n) noexcept {
+  return gufo::win32_compat::write_fd(fd, buf, n);
+}
+inline std::int64_t fs_lseek(int fd, std::int64_t off, int whence) noexcept {
+  return gufo::win32_compat::lseek_fd(fd, off, whence);
+}
+inline int fs_fsync(int fd) noexcept { return gufo::win32_compat::fsync_fd(fd); }
+inline int fs_openat(int dirfd, const char* name, int flags,
+                     int mode = 0644) noexcept {
+  return gufo::win32_compat::openat_compat(dirfd, name, flags, mode);
+}
+inline int fs_fstatat(int dirfd, const char* name, StatBuf* st,
+                      int flags) noexcept {
+  return gufo::win32_compat::fstatat_compat(dirfd, name, st, flags);
+}
+inline int fs_unlinkat(int dirfd, const char* name, int flags) noexcept {
+  return gufo::win32_compat::unlinkat_compat(dirfd, name, flags);
+}
+inline int fs_renameat(int olddir, const char* oldname, int newdir,
+                       const char* newname) noexcept {
+  return gufo::win32_compat::renameat_compat(olddir, oldname, newdir, newname);
+}
+inline std::uint64_t fs_getpid() noexcept {
+  return static_cast<std::uint64_t>(GetCurrentProcessId());
+}
+inline std::uint32_t fs_geteuid() noexcept { return 0; }
+#else
+using StatBuf = struct stat;
+inline int fs_close(int fd) noexcept { return ::close(fd); }
+inline int fs_flock(int fd, int op) noexcept { return ::flock(fd, op); }
+inline ssize_t fs_read(int fd, void* buf, std::size_t n) noexcept {
+  return ::read(fd, buf, n);
+}
+inline ssize_t fs_write(int fd, const void* buf, std::size_t n) noexcept {
+  return ::write(fd, buf, n);
+}
+inline std::int64_t fs_lseek(int fd, std::int64_t off, int whence) noexcept {
+  return ::lseek(fd, off, whence);
+}
+inline int fs_fsync(int fd) noexcept { return ::fsync(fd); }
+inline int fs_openat(int dirfd, const char* name, int flags,
+                     int mode = 0644) noexcept {
+  return ::openat(dirfd, name, flags, mode);
+}
+inline int fs_fstatat(int dirfd, const char* name, StatBuf* st,
+                      int flags) noexcept {
+  return ::fstatat(dirfd, name, st, flags);
+}
+inline int fs_unlinkat(int dirfd, const char* name, int flags) noexcept {
+  return ::unlinkat(dirfd, name, flags);
+}
+inline int fs_renameat(int olddir, const char* oldname, int newdir,
+                       const char* newname) noexcept {
+  return ::renameat(olddir, oldname, newdir, newname);
+}
+inline std::uint64_t fs_getpid() noexcept {
+  return static_cast<std::uint64_t>(::getpid());
+}
+inline std::uint32_t fs_geteuid() noexcept {
+  return static_cast<std::uint32_t>(::geteuid());
+}
+#endif
 
 TextRunnerDescriptor DescriptorForInput(
     const TextModelRunner& runner,
@@ -98,7 +174,7 @@ public:
       : descriptor_(descriptor) {}
   ~ScopedFileDescriptor() {
     if (descriptor_ >= 0) {
-      ::close(descriptor_);
+      fs_close(descriptor_);
     }
   }
 
@@ -110,7 +186,7 @@ public:
   ScopedFileDescriptor& operator=(ScopedFileDescriptor&& other) noexcept {
     if (this != &other) {
       if (descriptor_ >= 0) {
-        ::close(descriptor_);
+        fs_close(descriptor_);
       }
       descriptor_ = std::exchange(other.descriptor_, -1);
     }
@@ -170,14 +246,14 @@ public:
       : descriptor_(descriptor) {
     int result;
     do {
-      result = ::flock(descriptor_, operation);
+      result = fs_flock(descriptor_, operation);
     } while (result != 0 && errno == EINTR);
     acquired_ = result == 0;
   }
 
   ~ScopedFileLock() {
     if (acquired_) {
-      while (::flock(descriptor_, LOCK_UN) != 0 && errno == EINTR) {
+      while (fs_flock(descriptor_, LOCK_UN) != 0 && errno == EINTR) {
       }
     }
   }
@@ -295,7 +371,7 @@ bool WriteAll(int descriptor, std::span<const std::uint8_t> bytes) noexcept {
   std::size_t offset = 0;
   while (offset < bytes.size()) {
     const ssize_t written =
-        ::write(descriptor, bytes.data() + offset, bytes.size() - offset);
+        fs_write(descriptor, bytes.data() + offset, bytes.size() - offset);
     if (written < 0) {
       if (errno == EINTR) {
         continue;
@@ -314,7 +390,7 @@ bool ReadAll(int descriptor, std::span<std::uint8_t> bytes) noexcept {
   std::size_t offset = 0;
   while (offset < bytes.size()) {
     const ssize_t count =
-        ::read(descriptor, bytes.data() + offset, bytes.size() - offset);
+        fs_read(descriptor, bytes.data() + offset, bytes.size() - offset);
     if (count < 0) {
       if (errno == EINTR) {
         continue;
@@ -639,7 +715,7 @@ struct ContinuationDiskStore::Impl {
     if (writer.joinable())
       writer.join();
     if (directory_fd >= 0) {
-      ::close(directory_fd);
+      fs_close(directory_fd);
     }
   }
 
@@ -711,6 +787,18 @@ struct ContinuationDiskStore::Impl {
       }
     }
 
+#if defined(_WIN32)
+    StatBuf status{};
+    if (gufo::win32_compat::stat_path_info(options.directory, &status) != 0) {
+      throw std::runtime_error(
+          ErrnoMessage("failed to inspect continuation disk directory"));
+    }
+    if (!S_ISDIR(status.st_mode) || S_ISLNK(status.st_mode)) {
+      throw std::runtime_error(
+          "continuation disk directory is not a private owned directory");
+    }
+    directory_fd = gufo::win32_compat::open_dir(options.directory);
+#else
     struct stat status{};
     if (::lstat(options.directory.c_str(), &status) != 0) {
       throw std::runtime_error(
@@ -728,6 +816,7 @@ struct ContinuationDiskStore::Impl {
 
     directory_fd = ::open(options.directory.c_str(),
                           O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+#endif
     if (directory_fd < 0) {
       throw std::runtime_error(
           ErrnoMessage("failed to open continuation disk directory"));
@@ -801,17 +890,18 @@ struct ContinuationDiskStore::Impl {
   }
 
   [[nodiscard]] bool SafeRegularFile(std::string_view filename,
-                                     struct stat* status) const noexcept {
+                                     StatBuf* status) const noexcept {
     if (filename.empty() || filename.find('/') != std::string_view::npos ||
+        filename.find('\\') != std::string_view::npos ||
         filename.find("..") != std::string_view::npos || status == nullptr) {
       return false;
     }
-    if (::fstatat(directory_fd, std::string(filename).c_str(), status,
-                  AT_SYMLINK_NOFOLLOW) != 0) {
+    if (fs_fstatat(directory_fd, std::string(filename).c_str(), status,
+                   AT_SYMLINK_NOFOLLOW) != 0) {
       return false;
     }
     return S_ISREG(status->st_mode) && !S_ISLNK(status->st_mode) &&
-           status->st_uid == ::geteuid() &&
+           status->st_uid == fs_geteuid() &&
            (status->st_mode & (S_IRWXG | S_IRWXO)) == 0 &&
            (status->st_mode & S_IRUSR) != 0;
   }
@@ -823,7 +913,7 @@ struct ContinuationDiskStore::Impl {
     if (image == nullptr || failure_reason == nullptr) {
       return false;
     }
-    struct stat status{};
+    StatBuf status{};
     if (!SafeRegularFile(filename, &status)) {
       *failure_reason = ContinuationDiskEventReason::kUnsafeFile;
       return false;
@@ -839,8 +929,8 @@ struct ContinuationDiskStore::Impl {
       return false;
     }
     const ScopedFileDescriptor file(
-        ::openat(directory_fd, std::string(filename).c_str(),
-                 O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+        fs_openat(directory_fd, std::string(filename).c_str(),
+                  O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
     if (!file) {
       *failure_reason = ContinuationDiskEventReason::kIoFailure;
       return false;
@@ -852,7 +942,7 @@ struct ContinuationDiskStore::Impl {
     }
     std::uint8_t trailing = 0;
     while (true) {
-      const ssize_t count = ::read(file.get(), &trailing, 1);
+      const ssize_t count = fs_read(file.get(), &trailing, 1);
       if (count < 0 && errno == EINTR) {
         continue;
       }
@@ -877,7 +967,7 @@ struct ContinuationDiskStore::Impl {
         file_bytes == nullptr) {
       return false;
     }
-    struct stat status{};
+    StatBuf status{};
     if (!SafeRegularFile(filename, &status)) {
       *failure_reason = ContinuationDiskEventReason::kUnsafeFile;
       return false;
@@ -893,8 +983,8 @@ struct ContinuationDiskStore::Impl {
       return false;
     }
     const ScopedFileDescriptor file(
-        ::openat(directory_fd, std::string(filename).c_str(),
-                 O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+        fs_openat(directory_fd, std::string(filename).c_str(),
+                  O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
     if (!file) {
       *failure_reason = ContinuationDiskEventReason::kIoFailure;
       return false;
@@ -923,7 +1013,7 @@ struct ContinuationDiskStore::Impl {
 
   void RemoveFileOnly(std::string_view filename) const noexcept {
     if (!filename.empty()) {
-      (void)::unlinkat(directory_fd, std::string(filename).c_str(), 0);
+      (void)fs_unlinkat(directory_fd, std::string(filename).c_str(), 0);
     }
   }
 
@@ -1064,7 +1154,7 @@ struct ContinuationDiskStore::Impl {
     if (entry == entries.end()) {
       return true;
     }
-    if (::unlinkat(directory_fd, entry->filename.c_str(), 0) != 0 &&
+    if (fs_unlinkat(directory_fd, entry->filename.c_str(), 0) != 0 &&
         errno != ENOENT) {
       Emit(ContinuationDiskEventAction::kSkipped,
            ContinuationDiskEventReason::kIoFailure, entry->file_bytes,
@@ -1124,8 +1214,7 @@ struct ContinuationDiskStore::Impl {
     const std::uint64_t random_value =
         (static_cast<std::uint64_t>(random_device()) << 32U) ^
         static_cast<std::uint64_t>(random_device()) ^
-        static_cast<std::uint64_t>(++unique_counter) ^
-        static_cast<std::uint64_t>(::getpid());
+        static_cast<std::uint64_t>(++unique_counter) ^ fs_getpid();
     std::ostringstream output;
     output << std::hex << std::setfill('0') << std::setw(16) << random_value;
     return output.str();
@@ -1135,9 +1224,9 @@ struct ContinuationDiskStore::Impl {
     for (int attempt = 0; attempt < 64; ++attempt) {
       const std::string filename =
           digest + "-" + UniqueSuffix() + std::string(kFileSuffix);
-      struct stat status{};
-      if (::fstatat(directory_fd, filename.c_str(), &status,
-                    AT_SYMLINK_NOFOLLOW) != 0 &&
+      StatBuf status{};
+      if (fs_fstatat(directory_fd, filename.c_str(), &status,
+                     AT_SYMLINK_NOFOLLOW) != 0 &&
           errno == ENOENT) {
         return filename;
       }
@@ -1159,9 +1248,9 @@ struct ContinuationDiskStore::Impl {
     const std::string temporary_filename =
         std::string(kTemporaryPrefix) + UniqueSuffix();
     ScopedFileDescriptor temporary(
-        ::openat(directory_fd, temporary_filename.c_str(),
-                 O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
-                 S_IRUSR | S_IWUSR));
+        fs_openat(directory_fd, temporary_filename.c_str(),
+                  O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                  S_IRUSR | S_IWUSR));
     if (!temporary) {
       return false;
     }
@@ -1193,7 +1282,7 @@ struct ContinuationDiskStore::Impl {
         throw std::runtime_error("snapshot serialization truncated");
       }
       const auto checksum = hasher.FinishHex();
-      if (::lseek(temporary.get(), kChecksumOffset, SEEK_SET) < 0 ||
+      if (fs_lseek(temporary.get(), kChecksumOffset, SEEK_SET) < 0 ||
           !WriteAll(temporary.get(),
                     {reinterpret_cast<const std::uint8_t*>(checksum.data()),
                      checksum.size()})) {
@@ -1202,23 +1291,23 @@ struct ContinuationDiskStore::Impl {
     } catch (...) {
       valid = false;
     }
-    valid = valid && ::fsync(temporary.get()) == 0;
+    valid = valid && fs_fsync(temporary.get()) == 0;
     const int raw_descriptor = temporary.release();
-    if (::close(raw_descriptor) != 0) {
+    if (fs_close(raw_descriptor) != 0) {
       valid = false;
     }
     if (!valid) {
       RemoveFileOnly(temporary_filename);
       return false;
     }
-    if (::renameat(directory_fd, temporary_filename.c_str(), directory_fd,
-                   std::string(final_filename).c_str()) != 0) {
+    if (fs_renameat(directory_fd, temporary_filename.c_str(), directory_fd,
+                    std::string(final_filename).c_str()) != 0) {
       RemoveFileOnly(temporary_filename);
       return false;
     }
-    if (::fsync(directory_fd) != 0) {
+    if (fs_fsync(directory_fd) != 0) {
       RemoveFileOnly(final_filename);
-      (void)::fsync(directory_fd);
+      (void)fs_fsync(directory_fd);
       return false;
     }
     return true;
@@ -1486,8 +1575,17 @@ struct ContinuationDiskStore::Impl {
 
   void TouchEntry(EntryIterator entry) {
     entry->last_access = std::filesystem::file_time_type::clock::now();
+#if defined(_WIN32)
+    std::filesystem::path base;
+    if (gufo::win32_compat::get_dir_path(directory_fd, &base)) {
+      std::error_code ec;
+      std::filesystem::last_write_time(base / entry->filename,
+                                       entry->last_access, ec);
+    }
+#else
     (void)::utimensat(directory_fd, entry->filename.c_str(), nullptr,
                       AT_SYMLINK_NOFOLLOW);
+#endif
   }
 
   [[nodiscard]] std::vector<std::size_t> SharedPrefixBoundaries(

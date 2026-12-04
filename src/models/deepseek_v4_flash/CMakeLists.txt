@@ -34,7 +34,7 @@ target_compile_definitions(gufo_deepseek_v4_flash_mmq PRIVATE
   DS4_ROCM_WMMA_MMQ_Y=64)
 
 target_compile_options(gufo_deepseek_v4_flash_mmq PRIVATE
-  $<$<COMPILE_LANGUAGE:HIP>:-O3;-ffast-math;-fno-finite-math-only;-Wno-unused-value;-Wno-unused-command-line-argument>)
+  $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-O3;${GUFO_CLANG_OPTION}-ffast-math;${GUFO_CLANG_OPTION}-fno-finite-math-only;-Wno-unused-value;-Wno-unused-command-line-argument>)
 
 target_include_directories(gufo_deepseek_v4_flash_mmq
   SYSTEM PUBLIC
@@ -63,8 +63,8 @@ target_compile_definitions(gufo_deepseek_v4_flash PRIVATE
   DS4_ROCM_BUILD=1)
 
 target_compile_options(gufo_deepseek_v4_flash PRIVATE
-  $<$<COMPILE_LANGUAGE:CXX>:-O3;-ffast-math;-fno-finite-math-only>
-  $<$<COMPILE_LANGUAGE:HIP>:-O3;-ffast-math;-fno-finite-math-only;-Wno-unused-command-line-argument>)
+  $<$<COMPILE_LANGUAGE:CXX>:${GUFO_CLANG_OPTION}-O3;${GUFO_CLANG_OPTION}-ffast-math;${GUFO_CLANG_OPTION}-fno-finite-math-only>
+  $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-O3;${GUFO_CLANG_OPTION}-ffast-math;${GUFO_CLANG_OPTION}-fno-finite-math-only;-Wno-unused-command-line-argument>)
 
 target_include_directories(gufo_deepseek_v4_flash PUBLIC ${PROJECT_SOURCE_DIR})
 target_include_directories(gufo_deepseek_v4_flash SYSTEM PUBLIC

@@ -47,7 +47,7 @@ if(ENGINE_ENABLE_HIP)
     GGML_HIP_NO_VMM
     DS4_ROCM_WMMA_MMQ_Y=64)
   target_compile_options(gufo_glm53_flash_rocm PRIVATE
-    $<$<COMPILE_LANGUAGE:HIP>:-O3;-ffast-math;-fno-finite-math-only;-Wno-unused-value;-Wno-unused-command-line-argument>)
+    $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-O3;${GUFO_CLANG_OPTION}-ffast-math;${GUFO_CLANG_OPTION}-fno-finite-math-only;-Wno-unused-value;-Wno-unused-command-line-argument>)
   target_include_directories(gufo_glm53_flash_rocm PUBLIC ${CMAKE_SOURCE_DIR})
   target_link_libraries(gufo_glm53_flash_rocm PUBLIC
     gufo_glm53_flash gufo_deepseek_v4_flash_mmq)

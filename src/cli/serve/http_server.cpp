@@ -1,5 +1,8 @@
 #include "src/cli/serve/http_server.hpp"
 
+#if defined(_WIN32)
+#include "src/core/platform/win32_sockets.hpp"
+#else
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -8,6 +11,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -36,20 +40,22 @@
 #include <thread>
 #include <utility>
 
+#if defined(GUFO_ENABLE_MEDIA)
 #include "src/cli/serve/asr_service.hpp"
 #include "src/cli/serve/audio_asr_api.hpp"
 #include "src/cli/serve/audio_tts_api.hpp"
 #include "src/cli/serve/audio_websocket.hpp"
 #include "src/cli/serve/image_api.hpp"
+#include "src/cli/serve/tts_service.hpp"
+#include "src/cli/serve/video_api.hpp"
+#include "src/cli/serve/video_jobs.hpp"
+#endif
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/openai_chat.hpp"
 #include "src/cli/serve/poison.hpp"
 #include "src/cli/serve/sampling_request.hpp"
 #include "src/cli/serve/stop_sequences.hpp"
 #include "src/cli/serve/trace.hpp"
-#include "src/cli/serve/tts_service.hpp"
-#include "src/cli/serve/video_api.hpp"
-#include "src/cli/serve/video_jobs.hpp"
 #include "src/cli/serve/websocket.hpp"
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/json.hpp"
@@ -94,6 +100,10 @@ class ShutdownSignals {
 public:
   ShutdownSignals() {
     shutdown_signal.store(0, std::memory_order_relaxed);
+#if defined(_WIN32)
+    previous_interrupt_ = std::signal(SIGINT, RequestShutdown);
+    previous_terminate_ = std::signal(SIGTERM, RequestShutdown);
+#else
     struct sigaction action{};
     action.sa_handler = RequestShutdown;
     ::sigemptyset(&action.sa_mask);
@@ -106,17 +116,28 @@ public:
       throw std::system_error(error, std::generic_category(),
                               "install SIGTERM handler");
     }
+#endif
   }
   ~ShutdownSignals() {
+#if defined(_WIN32)
+    (void)std::signal(SIGTERM, previous_terminate_);
+    (void)std::signal(SIGINT, previous_interrupt_);
+#else
     (void)::sigaction(SIGTERM, &previous_terminate_, nullptr);
     (void)::sigaction(SIGINT, &previous_interrupt_, nullptr);
+#endif
   }
   ShutdownSignals(const ShutdownSignals&) = delete;
   ShutdownSignals& operator=(const ShutdownSignals&) = delete;
 
 private:
+#if defined(_WIN32)
+  void (*previous_interrupt_)(int){SIG_DFL};
+  void (*previous_terminate_)(int){SIG_DFL};
+#else
   struct sigaction previous_interrupt_{};
   struct sigaction previous_terminate_{};
+#endif
 };
 
 // ---------------------------------------------------------------------------
@@ -126,7 +147,11 @@ private:
 bool ReadUntil(std::string& out, int fd, std::string_view delim) {
   char buf[4096];
   while (out.find(delim) == std::string::npos) {
+#if defined(_WIN32)
+    const ssize_t n = gufo::win32_sock::sock_recv(fd, buf, sizeof(buf), 0);
+#else
     const ssize_t n = ::read(fd, buf, sizeof(buf));
+#endif
     if (n <= 0)
       return false;
     out.append(buf, static_cast<std::size_t>(n));
@@ -142,7 +167,11 @@ bool ReadN(std::string& out, int fd, std::size_t n) {
   char buf[4096];
   while (got < n) {
     const std::size_t want = std::min(sizeof(buf), n - got);
+#if defined(_WIN32)
+    const ssize_t r = gufo::win32_sock::sock_recv(fd, buf, want, 0);
+#else
     const ssize_t r = ::read(fd, buf, want);
+#endif
     if (r <= 0)
       return false;
     out.append(buf, static_cast<std::size_t>(r));
@@ -159,7 +188,12 @@ bool SendAll(int fd, std::string_view data) {
 #else
     const int flags = 0;
 #endif
+#if defined(_WIN32)
+    const ssize_t n = gufo::win32_sock::sock_send(fd, data.data() + sent,
+                                                  data.size() - sent, flags);
+#else
     const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, flags);
+#endif
     if (n <= 0)
       return false;
     sent += static_cast<std::size_t>(n);
@@ -191,6 +225,20 @@ bool SendChunk(int fd, std::string_view data, std::string_view prefix = {}) {
 }
 
 bool IsPeerDisconnected(int fd) noexcept {
+#if defined(_WIN32)
+  short revents = 0;
+  const int ready = gufo::win32_sock::poll_one(fd, POLLIN, &revents, 0);
+  if (ready <= 0)
+    return false;
+  if ((revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+    return true;
+  if ((revents & POLLIN) == 0)
+    return false;
+  char byte = 0;
+  const auto count = gufo::win32_sock::sock_recv(fd, &byte, 1, MSG_PEEK);
+  return count == 0 || (count < 0 && !gufo::win32_sock::last_would_block() &&
+                        !gufo::win32_sock::last_eintr());
+#else
   pollfd descriptor{
       .fd = fd,
       .events = POLLIN | POLLERR | POLLHUP,
@@ -214,6 +262,7 @@ bool IsPeerDisconnected(int fd) noexcept {
   const auto count = ::recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
   return count == 0 || (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
                         errno != EINTR);
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -836,6 +885,7 @@ HttpResponse ListModels(TextGenerationBackend* backend,
     model["architecture"] = std::move(architecture);
     data.push_back(std::move(model));
   }
+#if defined(GUFO_ENABLE_MEDIA)
   if (video_jobs != nullptr && video_jobs->ready()) {
     json::Value root_model = json::Value::object();
     root_model["id"] = "minimax-h3";
@@ -884,6 +934,12 @@ HttpResponse ListModels(TextGenerationBackend* backend,
     model["capability"] = "image";
     data.push_back(std::move(model));
   }
+#else
+  (void)video_jobs;
+  (void)tts;
+  (void)asr;
+  (void)images;
+#endif
   resp["data"] = std::move(data);
   return Ok(resp);
 }
@@ -1681,22 +1737,28 @@ LoadingResponder::LoadingResponder(const std::string& host, int port) {
   if (port <= 0 || port > 65535 ||
       !ParseListenAddress(host, port, &addr, &addr_length))
     return;
-  const int fd = ::socket(addr.ss_family, SOCK_STREAM, 0);
+  const int fd = static_cast<int>(::socket(addr.ss_family, SOCK_STREAM, 0));
   if (fd < 0)
     return;
   // Match HttpServer::start, which binds the same address after stop().
   const int yes = 1;
   const int no = 0;
-  ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+  ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR,
+               reinterpret_cast<const char*>(&yes), sizeof(yes));
   if ((addr.ss_family == AF_INET6 &&
-       ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &no, sizeof(no)) != 0) ||
+       ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY,
+                    reinterpret_cast<const char*>(&no), sizeof(no)) != 0) ||
       ::bind(fd, reinterpret_cast<sockaddr*>(&addr), addr_length) < 0 ||
       ::listen(fd, 16) < 0) {
     const int error = errno;
     Logger::Debug("server", "event=loading_listener_unavailable host=" + host +
                                 " port=" + std::to_string(port) +
                                 " errno=" + std::to_string(error));
+#if defined(_WIN32)
+    gufo::win32_sock::close_sock(fd);
+#else
     ::close(fd);
+#endif
     return;
   }
   listen_fd_ = fd;
@@ -1712,7 +1774,11 @@ void LoadingResponder::stop() {
   if (thread_.joinable())
     thread_.join();
   if (listen_fd_ >= 0) {
+#if defined(_WIN32)
+    gufo::win32_sock::close_sock(listen_fd_);
+#else
     ::close(listen_fd_);
+#endif
     listen_fd_ = -1;
   }
 }
@@ -1727,10 +1793,17 @@ void LoadingResponder::serve() {
   // the wait: a client that connects and sends nothing must not delay stop().
   constexpr auto kRequestWait = std::chrono::milliseconds(500);
   while (!stopped_.load(std::memory_order_acquire)) {
+#if defined(_WIN32)
+    if (gufo::win32_sock::poll_one(listen_fd_, POLLIN, nullptr, 100) <= 0)
+      continue;
+    const int client_fd =
+        static_cast<int>(::accept(static_cast<SOCKET>(listen_fd_), nullptr, nullptr));
+#else
     pollfd listener{.fd = listen_fd_, .events = POLLIN, .revents = 0};
     if (::poll(&listener, 1, 100) <= 0)
       continue;
     const int client_fd = ::accept(listen_fd_, nullptr, nullptr);
+#endif
     if (client_fd < 0)
       continue;
     std::string head;
@@ -1741,19 +1814,33 @@ void LoadingResponder::serve() {
           std::chrono::duration_cast<std::chrono::milliseconds>(
               deadline - std::chrono::steady_clock::now())
               .count();
+#if defined(_WIN32)
+      if (remaining <= 0 ||
+          gufo::win32_sock::poll_one(client_fd, POLLIN, nullptr,
+                                     static_cast<int>(remaining)) <= 0)
+        break;
+      char buffer[2048];
+      const ssize_t received =
+          gufo::win32_sock::sock_recv(client_fd, buffer, sizeof(buffer), 0);
+#else
       pollfd client{.fd = client_fd, .events = POLLIN, .revents = 0};
       if (remaining <= 0 ||
           ::poll(&client, 1, static_cast<int>(remaining)) <= 0)
         break;
       char buffer[2048];
       const ssize_t received = ::recv(client_fd, buffer, sizeof(buffer), 0);
+#endif
       if (received <= 0)
         break;
       head.append(buffer, static_cast<std::size_t>(received));
     }
     (void)SendAll(client_fd, reply);
     ::shutdown(client_fd, SHUT_WR);
+#if defined(_WIN32)
+    gufo::win32_sock::close_sock(client_fd);
+#else
     ::close(client_fd);
+#endif
   }
 }
 
@@ -1823,7 +1910,11 @@ HttpServer::HttpServer(std::string host, int port,
 HttpServer::~HttpServer() {
   stop();
   if (listen_fd_ >= 0) {
+#if defined(_WIN32)
+    gufo::win32_sock::close_sock(listen_fd_);
+#else
     ::close(listen_fd_);
+#endif
   }
 }
 
@@ -1882,24 +1973,31 @@ bool HttpServer::start(std::string* error) {
     }
     return false;
   }
+#if !defined(_WIN32)
   (void)::signal(SIGPIPE, SIG_IGN);
-  listen_fd_ = ::socket(addr.ss_family, SOCK_STREAM, 0);
+#endif
+  listen_fd_ = static_cast<int>(::socket(addr.ss_family, SOCK_STREAM, 0));
   if (listen_fd_ < 0) {
     if (error != nullptr)
       *error = "socket() failed";
     return false;
   }
   const int yes = 1;
-  ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+  ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR,
+               reinterpret_cast<const char*>(&yes), sizeof(yes));
   // `::` serves IPv4 clients too. Set it explicitly: the kernel default
   // follows net.ipv6.bindv6only, which differs between hosts.
   const int no = 0;
   if (addr.ss_family == AF_INET6 &&
-      ::setsockopt(listen_fd_, IPPROTO_IPV6, IPV6_V6ONLY, &no, sizeof(no)) !=
-          0) {
+      ::setsockopt(listen_fd_, IPPROTO_IPV6, IPV6_V6ONLY,
+                   reinterpret_cast<const char*>(&no), sizeof(no)) != 0) {
     if (error != nullptr)
       *error = "setsockopt(IPV6_V6ONLY) failed";
+#if defined(_WIN32)
+    gufo::win32_sock::close_sock(listen_fd_);
+#else
     ::close(listen_fd_);
+#endif
     listen_fd_ = -1;
     return false;
   }
@@ -1908,14 +2006,22 @@ bool HttpServer::start(std::string* error) {
     if (error != nullptr) {
       *error = "bind() failed on " + host_ + ":" + std::to_string(port_);
     }
+#if defined(_WIN32)
+    gufo::win32_sock::close_sock(listen_fd_);
+#else
     ::close(listen_fd_);
+#endif
     listen_fd_ = -1;
     return false;
   }
   if (::listen(listen_fd_, 16) < 0) {
     if (error != nullptr)
       *error = "listen() failed";
+#if defined(_WIN32)
+    gufo::win32_sock::close_sock(listen_fd_);
+#else
     ::close(listen_fd_);
+#endif
     listen_fd_ = -1;
     return false;
   }
@@ -1927,7 +2033,11 @@ bool HttpServer::start(std::string* error) {
       if (error != nullptr) {
         *error = "getsockname() failed";
       }
+#if defined(_WIN32)
+      gufo::win32_sock::close_sock(listen_fd_);
+#else
       ::close(listen_fd_);
+#endif
       listen_fd_ = -1;
       return false;
     }
@@ -1946,10 +2056,15 @@ void HttpServer::run(bool handle_signals) {
   // Poll even without signal handling so device loss is observed while a
   // request worker is blocked writing to a slow client. Nonblocking accept
   // also keeps a vanished connection from wedging this observation loop.
+#if defined(_WIN32)
+  if (gufo::win32_sock::set_nonblocking(listen_fd_, true) != 0)
+    throw std::runtime_error("configure HTTP listener");
+#else
   const int flags = ::fcntl(listen_fd_, F_GETFL, 0);
   if (flags < 0 || ::fcntl(listen_fd_, F_SETFL, flags | O_NONBLOCK) != 0)
     throw std::system_error(errno, std::generic_category(),
                             "configure HTTP listener");
+#endif
   Logger::Info(
       "server",
       "event=listening address=http://" +
@@ -1969,6 +2084,18 @@ void HttpServer::run(bool handle_signals) {
         break;
       }
     }
+#if defined(_WIN32)
+    const int ready = gufo::win32_sock::poll_one(listen_fd_, POLLIN, nullptr, 100);
+    if (ready < 0 && !gufo::win32_sock::last_eintr())
+      throw std::runtime_error("poll HTTP listener");
+    if (ready <= 0)
+      continue;
+    const int client_fd =
+        static_cast<int>(::accept(static_cast<SOCKET>(listen_fd_), nullptr, nullptr));
+    if (client_fd >= 0) {
+      gufo::win32_sock::set_nonblocking(client_fd, false);
+    }
+#else
     pollfd descriptor{.fd = listen_fd_, .events = POLLIN, .revents = 0};
     const int ready = ::poll(&descriptor, 1, 100);
     if (ready < 0 && errno != EINTR)
@@ -1977,6 +2104,7 @@ void HttpServer::run(bool handle_signals) {
     if (ready <= 0)
       continue;
     const int client_fd = ::accept(listen_fd_, nullptr, nullptr);
+#endif
     if (client_fd < 0) {
       if (stopped_.load(std::memory_order_acquire)) {
         break;
@@ -1984,7 +2112,11 @@ void HttpServer::run(bool handle_signals) {
       continue;
     }
     if (stopped_.load(std::memory_order_acquire)) {
+#if defined(_WIN32)
+      gufo::win32_sock::close_sock(client_fd);
+#else
       ::close(client_fd);
+#endif
       break;
     }
 
@@ -2002,7 +2134,11 @@ void HttpServer::run(bool handle_signals) {
           handle_connection(client_fd);
           {
             const std::lock_guard<std::mutex> lock(workers_mutex_);
+#if defined(_WIN32)
+            gufo::win32_sock::close_sock(worker_ptr->fd);
+#else
             ::close(worker_ptr->fd);
+#endif
             worker_ptr->fd = -1;
           }
           worker_ptr->done.store(true, std::memory_order_release);
@@ -2016,7 +2152,11 @@ void HttpServer::run(bool handle_signals) {
               "server_error", "overloaded");
       response.headers.emplace_back("Retry-After", "1");
       (void)SendAll(client_fd, BuildResponse(response));
+#if defined(_WIN32)
+      gufo::win32_sock::close_sock(client_fd);
+#else
       ::close(client_fd);
+#endif
     }
   }
   reap_workers();
@@ -2081,10 +2221,13 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
                               req.path == "/readyz")) {
     if (device_lost())
       return DeviceLost();
-    const bool ready = (backend_ != nullptr && backend_->ready()) ||
-                       (video_jobs_ != nullptr && video_jobs_->ready()) ||
+    const bool ready = (backend_ != nullptr && backend_->ready())
+#if defined(GUFO_ENABLE_MEDIA)
+                       || (video_jobs_ != nullptr && video_jobs_->ready()) ||
                        (tts_ != nullptr && tts_->ready()) ||
-                       (asr_ != nullptr && asr_->ready()) || images_ != nullptr;
+                       (asr_ != nullptr && asr_->ready()) || images_ != nullptr
+#endif
+        ;
     if (!ready) {
       return Err(503, "Service Unavailable", "model service is not ready",
                  "server_error", "not_ready");
@@ -2093,6 +2236,7 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
     body["status"] = "ready";
     if (backend_ != nullptr && backend_->ready()) {
       body["model"] = backend_->model_id();
+#if defined(GUFO_ENABLE_MEDIA)
     } else if (asr_ != nullptr && asr_->ready()) {
       body["model"] = asr_->model_id();
     } else if (tts_ != nullptr && tts_->ready()) {
@@ -2101,6 +2245,7 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
       body["model"] = images_->model_id();
     } else {
       body["model"] = "minimax-h3";
+#endif
     }
     return Ok(body);
   }
@@ -2109,6 +2254,7 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
     return ListModels(backend_.get(), video_jobs_.get(), tts_.get(), asr_.get(),
                       images_.get());
   }
+#if defined(GUFO_ENABLE_MEDIA)
   if (req.path == "/v1/images/generations" || req.path == "/v1/images/edits") {
     if (!images_)
       return Err(503, "Service Unavailable", "image service is not configured",
@@ -2151,6 +2297,7 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
     }
     return HandleAudioAsrApiRequest(req, *asr_);
   }
+#endif
   for (const auto& entry : routes_) {
     if (entry.first.first == req.method && entry.first.second == req.path) {
       if (req.method == "POST" && device_lost())
@@ -2178,9 +2325,14 @@ bool HttpServer::device_lost() {
 }
 
 void HttpServer::handle_connection(int client_fd) {
+#if defined(_WIN32)
+  gufo::win32_sock::set_timeout_ms(client_fd, SO_RCVTIMEO, 120000);
+  gufo::win32_sock::set_timeout_ms(client_fd, SO_SNDTIMEO, 120000);
+#else
   const struct timeval tv{120, 0};
   ::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   ::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
 
   const auto start_time = std::chrono::steady_clock::now();
   HttpRequest req;

@@ -12,6 +12,7 @@
 #include <fstream>
 #include <map>
 #include <stdexcept>
+#include <thread>
 
 #include "src/npu/runtime/atb_layout.hpp"
 
@@ -1155,7 +1156,7 @@ void NpuRuntime::ConvCommit(ConvLayer& cl, std::uint32_t k, bool settle) {
       return 2000;
     }();
     if (kSettleUs > 0)
-      usleep(static_cast<useconds_t>(kSettleUs));
+      std::this_thread::sleep_for(std::chrono::microseconds(kSettleUs));
   }
   cl.last_n =
       0;  // C rows now reflected in history; a repeat commit is a no-op.
@@ -1951,8 +1952,10 @@ bool AttnPrefill::Merge(int slot, std::uint32_t n, float* out,
       float tot[34 * 256];
       for (std::uint32_t i = 0; i < kAttnOutElems; ++i)
         std::memcpy(tot + std::size_t{i} * 256,
-                    ch_[slot] + ((std::size_t{c} * kAttnOutElems + i) * 4 + r) *
-                                    kRowBytes,
+                    ch_[slot] +
+                        ((static_cast<std::size_t>(c) * kAttnOutElems + i) * 4 +
+                         r) *
+                            kRowBytes,
                     1024);
       const float* o = tot;
       const float* lt = tot + std::size_t{32} * 256;

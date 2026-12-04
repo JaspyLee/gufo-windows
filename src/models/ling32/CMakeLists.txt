@@ -25,7 +25,7 @@ if(ENGINE_ENABLE_HIP)
     HIP_STANDARD_REQUIRED ON
     POSITION_INDEPENDENT_CODE ON)
   target_compile_options(gufo_ling32_gpu PRIVATE
-    $<$<COMPILE_LANGUAGE:HIP>:-O2;-fno-finite-math-only;-Wno-unused-command-line-argument>)
+    $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-O2;${GUFO_CLANG_OPTION}-fno-finite-math-only;-Wno-unused-command-line-argument>)
   target_include_directories(gufo_ling32_gpu PUBLIC ${CMAKE_SOURCE_DIR})
   target_link_libraries(gufo_ling32_gpu PUBLIC
     gufo_ling32 gufo_qwen38_flash_next hip::host roc::hipblas)

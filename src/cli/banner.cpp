@@ -1,6 +1,11 @@
 #include "src/cli/banner.hpp"
 
+#if defined(_WIN32)
+#include <io.h>
+#include <cstdio>
+#else
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cstdlib>
@@ -45,8 +50,13 @@ void PrintStartupBanner(std::string_view version,
     return;
   printed = true;
 
+#if defined(_WIN32)
+  if (::_isatty(::_fileno(stderr)) == 0 || SuppressesBanner(options))
+    return;
+#else
   if (::isatty(STDERR_FILENO) == 0 || SuppressesBanner(options))
     return;
+#endif
 
   const bool color = std::getenv("NO_COLOR") == nullptr;
   const bool unicode = SupportsUnicode();

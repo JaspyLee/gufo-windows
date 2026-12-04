@@ -13,7 +13,7 @@ if(ENGINE_ENABLE_HIP)
     gpu/kernels/kernels.hip.cpp)
   set_source_files_properties(gpu/kernels/kernels.hip.cpp PROPERTIES LANGUAGE HIP)
   target_compile_options(gufo_laguna PRIVATE
-    $<$<COMPILE_LANGUAGE:HIP>:-O3;-Wno-unused-command-line-argument>)
+    $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-O3;-Wno-unused-command-line-argument>)
   target_link_libraries(gufo_laguna PUBLIC
     gufo_qwen38_flash_next gufo_qwen38_flash_next_mmq hip::host)
 else()

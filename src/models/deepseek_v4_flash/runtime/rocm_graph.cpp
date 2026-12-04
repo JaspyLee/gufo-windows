@@ -6,6 +6,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -7939,7 +7942,19 @@ int ds4_rocm_graph_save_snapshot(const ds4_rocm_graph* graph,
     snap->cap = bytes + 1u;
   }
 
+#if defined(_WIN32)
+  char tmp_dir[MAX_PATH] = {};
+  char tmp_file[MAX_PATH] = {};
+  if (GetTempPathA(MAX_PATH, tmp_dir) == 0 ||
+      GetTempFileNameA(tmp_dir, "ds4", 0, tmp_file) == 0) {
+    payload_set_err(err, errlen,
+                    "failed to allocate temp buffer for session snapshot");
+    return 1;
+  }
+  FILE* fp = fopen(tmp_file, "w+bTD");
+#else
   FILE* fp = fmemopen(snap->ptr, static_cast<size_t>(bytes + 1u), "wb");
+#endif
   if (!fp) {
     payload_set_err(err, errlen,
                     "failed to open memory stream for session snapshot");
@@ -7948,6 +7963,18 @@ int ds4_rocm_graph_save_snapshot(const ds4_rocm_graph* graph,
   const int rc =
       rocm_graph_save_payload(graph, checkpoint, logits, prefill_capacity,
                               context_size, state, fp, err, errlen);
+#if defined(_WIN32)
+  if (rc == 0) {
+    if (fseek(fp, 0, SEEK_SET) != 0 ||
+        fread(snap->ptr, 1, static_cast<size_t>(bytes), fp) !=
+            static_cast<size_t>(bytes)) {
+      fclose(fp);
+      payload_set_err(err, errlen,
+                      "failed to copy memory session snapshot");
+      return 1;
+    }
+  }
+#endif
   if (fclose(fp) != 0 && rc == 0) {
     payload_set_err(err, errlen, "failed to finalize memory session snapshot");
     return 1;
@@ -7974,7 +8001,25 @@ int ds4_rocm_graph_load_snapshot(ds4_rocm_graph* graph, ds4_tokens* checkpoint,
         return 1;
     }
 
+#if defined(_WIN32)
+    char tmp_dir[MAX_PATH] = {};
+    char tmp_file[MAX_PATH] = {};
+    if (GetTempPathA(MAX_PATH, tmp_dir) == 0 ||
+        GetTempFileNameA(tmp_dir, "ds4", 0, tmp_file) == 0) {
+        payload_set_err(err, errlen, "failed to allocate temp buffer for session snapshot restore");
+        return 1;
+    }
+    FILE *fp = fopen(tmp_file, "w+bTD");
+    if (fp) {
+        if (fwrite(snap->ptr, 1, (size_t)snap->len, fp) != (size_t)snap->len ||
+            fseek(fp, 0, SEEK_SET) != 0) {
+            fclose(fp);
+            fp = nullptr;
+        }
+    }
+#else
     FILE *fp = fmemopen((void *)snap->ptr, (size_t)snap->len, "rb");
+#endif
     if (!fp) {
         payload_set_err(err, errlen, "failed to open memory stream for session snapshot restore");
         return 1;

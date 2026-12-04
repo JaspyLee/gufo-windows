@@ -1,6 +1,10 @@
 #include "src/cli/serve/text_model_runner.hpp"
 
+#if defined(_WIN32)
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -169,6 +173,12 @@ namespace {
 /// Host RAM still available, after cgroup limits. Unified-memory device
 /// allocations draw from the same RAM, so HIP's device capacity is not used.
 std::uint64_t HostAvailableBytes() {
+#if defined(_WIN32)
+  MEMORYSTATUSEX ms{};
+  ms.dwLength = sizeof(ms);
+  return GlobalMemoryStatusEx(&ms) ? static_cast<std::uint64_t>(ms.ullAvailPhys)
+                                   : 0;
+#else
   const long pages = sysconf(_SC_AVPHYS_PAGES);
   const long page_size = sysconf(_SC_PAGESIZE);
   if (pages <= 0 || page_size <= 0)
@@ -184,6 +194,7 @@ std::uint64_t HostAvailableBytes() {
   membership_text << membership.rdbuf();
   return CgroupAvailableBytes("/sys/fs/cgroup", membership_text.str(),
                               available);
+#endif
 }
 
 std::size_t ClampToSize(std::uint64_t bytes) {

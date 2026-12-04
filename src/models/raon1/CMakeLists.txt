@@ -5,7 +5,7 @@ add_library(gufo_raon1 STATIC
 target_include_directories(gufo_raon1 PUBLIC ${PROJECT_SOURCE_DIR})
 target_link_libraries(gufo_raon1 PUBLIC gufo_core)
 
-add_executable(gufo_raon1_ref_check reference_check.cpp)
+add_executable(gufo_raon1_ref_check EXCLUDE_FROM_ALL reference_check.cpp)
 target_link_libraries(gufo_raon1_ref_check PRIVATE gufo_raon1)
 
 if(ENGINE_ENABLE_HIP)
@@ -13,7 +13,7 @@ if(ENGINE_ENABLE_HIP)
   set_source_files_properties(kernels/rocm/raon.hip.cpp PROPERTIES LANGUAGE HIP)
   set_target_properties(gufo_raon1_rocm PROPERTIES HIP_STANDARD 20)
   target_compile_options(gufo_raon1_rocm PRIVATE
-    $<$<COMPILE_LANGUAGE:HIP>:-O3;-Wno-unused-command-line-argument>)
+    $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-O3;-Wno-unused-command-line-argument>)
   target_include_directories(gufo_raon1_rocm PUBLIC ${PROJECT_SOURCE_DIR})
   target_link_libraries(gufo_raon1_rocm PUBLIC gufo_raon1 hip::host)
 

@@ -1,4 +1,6 @@
-# gufo on Strix Halo: GPU + XDNA2 NPU inference
+# gufo on Strix Halo: GPU + XDNA2 NPU inference (Windows Port)
+
+> **Windows 11 (`x64`) Native Port:** See [BUILD-WINDOWS.md](BUILD-WINDOWS.md) for prerequisites (TheRock 10.1.0 `gfx1151` HIP SDK, XRT 2.21 Windows SDK, vcpkg, CMake 4.x), build instructions (`cmake --preset windows-npu-release`), and verified Strix Halo Windows GPU + XDNA2 NPU + embedded MTP benchmarks (**3,001 tok/s** `pp4096`, **100.9 tok/s** Python code decode with embedded MTP on `Qwen3.6-35B-A3B`). Forked from [`mikealanni/gufo`](https://github.com/mikealanni/gufo) / [`gufo-org/gufo`](https://github.com/gufo-org/gufo) (MIT).
 
 Fast local inference for AMD Strix Halo (Ryzen AI MAX+ 395, Radeon 8060S
 `gfx1151`), with prefill shared between the GPU and the Ryzen AI NPU and

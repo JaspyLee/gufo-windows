@@ -1,8 +1,12 @@
 #include "src/models/glm53_flash/kernels/rocm/executor.hpp"
 
-#include <fcntl.h>
 #include <hipblas/hipblas.h>
+#if defined(_WIN32)
+#include "src/core/platform/win32_compat.hpp"
+#else
+#include <fcntl.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -372,8 +376,14 @@ bool Executor::CopyToDevice(void* dst, const core::GgufTensorInfo& t,
     const std::size_t n = std::min(kUploadChunk, t.size_bytes - done);
     std::size_t got = 0;
     while (got < n) {
+#if defined(_WIN32)
+      const ssize_t r = gufo::win32_compat::pread_fd(
+          fd, static_cast<char*>(staging_) + got, n - got,
+          static_cast<std::int64_t>(file_offset + done + got));
+#else
       const ssize_t r = pread(fd, static_cast<char*>(staging_) + got, n - got,
                               static_cast<off_t>(file_offset + done + got));
+#endif
       if (r <= 0) {
         if (error != nullptr)
           *error = "read failed for " + std::string(t.name);
@@ -387,8 +397,10 @@ bool Executor::CopyToDevice(void* dst, const core::GgufTensorInfo& t,
         *error = "upload failed for " + std::string(t.name);
       return false;
     }
+#if !defined(_WIN32)
     posix_fadvise(fd, static_cast<off_t>(file_offset + done),
                   static_cast<off_t>(n), POSIX_FADV_DONTNEED);
+#endif
     done += n;
   }
   return true;

@@ -1,6 +1,10 @@
 #include "src/core/diagnostics/linux_sysfs.h"
 
+#if defined(_WIN32)
+#include <windows.h>
+#else
 #include <sys/utsname.h>
+#endif
 
 #include <charconv>
 #include <fstream>
@@ -52,6 +56,19 @@ std::optional<std::string> LinuxSysfs::ReadFile(
 }
 
 std::optional<HostUnameInfo> LinuxSysfs::QueryUname() const {
+#if defined(_WIN32)
+  HostUnameInfo info;
+  info.sysname = "Windows";
+  char host[256]{};
+  DWORD hlen = sizeof(host);
+  if (GetComputerNameA(host, &hlen)) {
+    info.nodename = host;
+  }
+  info.release = "10/11";
+  info.version = "Windows x86_64";
+  info.machine = "x86_64";
+  return info;
+#else
   const auto version_opt = ReadFile(proc_root_ / "version");
   struct utsname uts{};
   if (uname(&uts) == 0) {
@@ -64,9 +81,22 @@ std::optional<HostUnameInfo> LinuxSysfs::QueryUname() const {
     return info;
   }
   return std::nullopt;
+#endif
 }
 
 std::optional<HostCpuInfo> LinuxSysfs::QueryCpuInfo() const {
+#if defined(_WIN32)
+  SYSTEM_INFO si{};
+  GetSystemInfo(&si);
+  HostCpuInfo cpu_info;
+  cpu_info.vendor_id = "AuthenticAMD";
+  cpu_info.model_name = "AMD Ryzen AI MAX+ (Windows)";
+  cpu_info.logical_cores = si.dwNumberOfProcessors;
+  cpu_info.physical_cores =
+      si.dwNumberOfProcessors > 1 ? si.dwNumberOfProcessors / 2 : 1;
+  cpu_info.numa_nodes = 1;
+  return cpu_info;
+#else
   const auto content_opt = ReadFile(proc_root_ / "cpuinfo");
   if (!content_opt) {
     return std::nullopt;
@@ -111,9 +141,22 @@ std::optional<HostCpuInfo> LinuxSysfs::QueryCpuInfo() const {
                             ? 1
                             : static_cast<std::uint32_t>(physical_ids.size());
   return cpu_info;
+#endif
 }
 
 std::optional<HostMemInfo> LinuxSysfs::QueryMemInfo() const {
+#if defined(_WIN32)
+  MEMORYSTATUSEX ms{};
+  ms.dwLength = sizeof(ms);
+  if (!GlobalMemoryStatusEx(&ms)) {
+    return std::nullopt;
+  }
+  HostMemInfo mem_info;
+  mem_info.total_bytes = ms.ullTotalPhys;
+  mem_info.available_bytes = ms.ullAvailPhys;
+  mem_info.free_bytes = ms.ullAvailPhys;
+  return mem_info;
+#else
   const auto content_opt = ReadFile(proc_root_ / "meminfo");
   if (!content_opt) {
     return std::nullopt;
@@ -144,6 +187,7 @@ std::optional<HostMemInfo> LinuxSysfs::QueryMemInfo() const {
     }
   }
   return mem_info;
+#endif
 }
 
 std::vector<SysfsGpuDevice> LinuxSysfs::QueryDrmGpuDevices() const {

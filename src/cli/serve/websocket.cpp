@@ -1,9 +1,13 @@
 #include "src/cli/serve/websocket.hpp"
 
+#include <openssl/evp.h>
+#if defined(_WIN32)
+#include "src/core/platform/win32_sockets.hpp"
+#else
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <openssl/evp.h>
 #include <sys/socket.h>
+#endif
 
 #include <array>
 #include <cctype>
@@ -88,6 +92,16 @@ WebSocket::WebSocket(int fd, std::string buffered)
   // Frame headers and audio payloads are separate writes; do not wait for a
   // delayed TCP acknowledgement before sending the payload.
   const int no_delay = 1;
+#if defined(_WIN32)
+  (void)::setsockopt(static_cast<SOCKET>(fd_), IPPROTO_TCP, TCP_NODELAY,
+                     reinterpret_cast<const char*>(&no_delay),
+                     sizeof(no_delay));
+  (void)gufo::win32_sock::set_timeout_ms(fd_, SO_SNDTIMEO, 5000);
+  int idle_ms = 0;
+  if (gufo::win32_sock::get_timeout_ms(fd_, SO_RCVTIMEO, &idle_ms) == 0 &&
+      idle_ms > 0)
+    idle_ = std::chrono::milliseconds(idle_ms);
+#else
   (void)::setsockopt(fd_, IPPROTO_TCP, TCP_NODELAY, &no_delay,
                      sizeof(no_delay));
   // Bound backpressure from a client that stops consuming audio. Read timeout
@@ -99,6 +113,7 @@ WebSocket::WebSocket(int fd, std::string buffered)
   if (::getsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &idle, &idle_size) == 0)
     idle_ = std::chrono::seconds(idle.tv_sec) +
             std::chrono::microseconds(idle.tv_usec);
+#endif
   last_send_ = std::chrono::steady_clock::now().time_since_epoch().count();
   reader_ = std::jthread([this] { ReadLoop(); });
 }
@@ -122,10 +137,17 @@ bool WebSocket::Read(char* data, std::size_t size) {
       size -= count;
       continue;
     }
+#if defined(_WIN32)
+    const auto count = gufo::win32_sock::sock_recv(fd_, data, size, 0);
+    if (count < 0 && gufo::win32_sock::last_eintr())
+      continue;
+    if (count < 0 && gufo::win32_sock::last_would_block()) {
+#else
     const auto count = ::recv(fd_, data, size, 0);
     if (count < 0 && errno == EINTR)
       continue;
     if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+#endif
       // A client that only listens to streamed output is not idle.
       const std::chrono::steady_clock::duration since_send(
           std::chrono::steady_clock::now().time_since_epoch().count() -
@@ -159,9 +181,16 @@ bool WebSocket::Send(std::uint8_t opcode, std::string_view bytes) {
   }
   for (auto part : {std::string_view(header), bytes}) {
     while (!part.empty()) {
+#if defined(_WIN32)
+      const auto count = gufo::win32_sock::sock_send(
+          fd_, part.data(), part.size(), MSG_NOSIGNAL);
+      if (count < 0 && gufo::win32_sock::last_eintr())
+        continue;
+#else
       const auto count = ::send(fd_, part.data(), part.size(), MSG_NOSIGNAL);
       if (count < 0 && errno == EINTR)
         continue;
+#endif
       if (count <= 0) {
         MarkClosed();
         (void)::shutdown(fd_, SHUT_RDWR);

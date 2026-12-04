@@ -121,5 +121,5 @@ if (ENGINE_ENABLE_HIP)
       ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_quant_gemm.hip
       ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_quant_wave64.hip
     TARGET_DIRECTORY gufo_core
-    APPEND PROPERTY COMPILE_OPTIONS -fno-slp-vectorize)
+    APPEND PROPERTY COMPILE_OPTIONS ${GUFO_CLANG_OPTION}-fno-slp-vectorize)
 endif()

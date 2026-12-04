@@ -1,9 +1,13 @@
 #include "src/cli/serve/inference_backend.hpp"
 
+#if defined(_WIN32)
+#include "src/core/platform/win32_sockets.hpp"
+#else
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -6930,19 +6934,28 @@ struct InferenceBackend::Impl {
       const int port = std::atoi(port_env);
       return [port](const std::string& q, const std::string& c) {
         models::qwen38_flash_next::JevBinaryVerdict verdict;
-        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        const int fd = static_cast<int>(::socket(AF_INET, SOCK_STREAM, 0));
         if (fd < 0)
           return verdict;
+#if defined(_WIN32)
+        gufo::win32_sock::set_timeout_ms(fd, SO_RCVTIMEO, 5000);
+        gufo::win32_sock::set_timeout_ms(fd, SO_SNDTIMEO, 5000);
+#else
         timeval tv{.tv_sec = 5, .tv_usec = 0};
         ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_port = htons(static_cast<std::uint16_t>(port));
         ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
         if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) !=
             0) {
+#if defined(_WIN32)
+          gufo::win32_sock::close_sock(fd);
+#else
           ::close(fd);
+#endif
           return verdict;
         }
         json::Value body = json::Value::object();
@@ -6954,6 +6967,21 @@ struct InferenceBackend::Impl {
             "Content-Type: application/json\r\nConnection: close\r\n"
             "Content-Length: " +
             std::to_string(payload.size()) + "\r\n\r\n" + payload;
+#if defined(_WIN32)
+        if (gufo::win32_sock::sock_send(fd, request.data(), request.size(),
+                                        MSG_NOSIGNAL) !=
+            static_cast<ssize_t>(request.size())) {
+          gufo::win32_sock::close_sock(fd);
+          return verdict;
+        }
+        std::string reply;
+        std::array<char, 2048> buf{};
+        for (ssize_t n;
+             (n = gufo::win32_sock::sock_recv(fd, buf.data(), buf.size(), 0)) >
+             0;)
+          reply.append(buf.data(), static_cast<std::size_t>(n));
+        gufo::win32_sock::close_sock(fd);
+#else
         if (::send(fd, request.data(), request.size(), MSG_NOSIGNAL) !=
             static_cast<ssize_t>(request.size())) {
           ::close(fd);
@@ -6964,6 +6992,7 @@ struct InferenceBackend::Impl {
         for (ssize_t n; (n = ::recv(fd, buf.data(), buf.size(), 0)) > 0;)
           reply.append(buf.data(), static_cast<std::size_t>(n));
         ::close(fd);
+#endif
         const auto number = [&reply](const char* key) {
           const auto pos = reply.find(key);
           return pos == std::string::npos

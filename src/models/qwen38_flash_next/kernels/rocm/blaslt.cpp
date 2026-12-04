@@ -1,6 +1,8 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/blaslt.hpp"
 
+#if !defined(_WIN32)
 #include <execinfo.h>
+#endif
 
 #include <array>
 #include <cstdio>
@@ -148,8 +150,10 @@ namespace {
 bool BlasLt::Gemm(const void* weights, const void* input, float* out,
                   hipDataType type, int m, int n, int k, std::string* error) {
   if (GemmTrace()) {
+#if !defined(_WIN32)
     void* frames[32];
     const int depth = backtrace(frames, 32);
+#endif
     auto show = [](const char* tag, const void* p) {
       std::size_t off = 0;
       std::size_t bytes = 0;
@@ -166,7 +170,9 @@ bool BlasLt::Gemm(const void* weights, const void* input, float* out,
     show("w", weights);
     show("in", input);
     show("out", out);
+#if !defined(_WIN32)
     backtrace_symbols_fd(frames, depth, 2);
+#endif
   }
   if (m <= 0 || n <= 0 || k <= 0) {
     AssignError(error, "hipBLASLt dimensions must be positive");

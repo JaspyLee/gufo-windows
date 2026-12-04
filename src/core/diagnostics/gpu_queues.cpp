@@ -139,8 +139,12 @@ void ApplyQueuePlan(const QueuePlan& plan) {
   if (plan.cap == 0) {
     return;
   }
+#if defined(_WIN32)
+  (void)_putenv_s(kQueueCapEnvironment, std::to_string(plan.cap).c_str());
+#else
   // Never clobbers an existing value; the operator case returns a zero cap.
   (void)::setenv(kQueueCapEnvironment, std::to_string(plan.cap).c_str(), 0);
+#endif
 }
 
 std::string DescribeQueuePlan(std::string_view kind, const QueuePlan& plan) {

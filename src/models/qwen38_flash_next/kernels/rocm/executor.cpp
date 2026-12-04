@@ -1,7 +1,9 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
 
+#if !defined(_WIN32)
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -260,6 +262,11 @@ std::uint32_t IndexerCapacity(const Config& c, std::uint32_t batch,
 
 void PopulateSnapshotPrefix(std::uint8_t* data, std::uint64_t bytes,
                             std::uint64_t worker_limit = 4) {
+#if defined(_WIN32)
+  (void)data;
+  (void)bytes;
+  (void)worker_limit;
+#else
   const long page = sysconf(_SC_PAGESIZE);
   if (page <= 0)
     return;
@@ -287,6 +294,7 @@ void PopulateSnapshotPrefix(std::uint8_t* data, std::uint64_t bytes,
     (void)madvise(data + skip, pages / workers * page, MADV_POPULATE_WRITE);
   }
   (void)madvise(data + skip, length, MADV_HUGEPAGE);
+#endif
 }
 
 }  // namespace
